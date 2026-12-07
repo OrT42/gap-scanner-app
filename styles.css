@@ -219,3 +219,15 @@ code { background: var(--panel-2); padding: 1px 6px; border-radius: 6px; font-si
 }
 .scan-btn:active { transform: scale(.97); }
 .scan-btn.busy { background: var(--accent-bg); color: var(--accent); cursor: progress; }
+
+/* tracking */
+.now { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.now-px { font-size: 1.6rem; font-weight: 800; }
+.now-chg { font-weight: 700; }
+.small { font-size: .82rem; }
+.spark { width: 100%; display: block; overflow: visible; }
+.spark .ref-close { stroke: var(--faint); stroke-dasharray: 4 4; stroke-width: 1; vector-effect: non-scaling-stroke; }
+.spark .ref-open { stroke: var(--muted); stroke-width: 1; opacity: .6; vector-effect: non-scaling-stroke; }
+.spark-axis { display: flex; justify-content: space-between; font-size: .68rem; color: var(--faint); margin-top: -4px; width: 100%; }
+.spark-big { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 14px 8px; }
+.scan-btn.done { background: var(--panel); border-color: var(--line); color: var(--muted); cursor: default; }

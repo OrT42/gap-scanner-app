@@ -1,7 +1,7 @@
 /* Gap Scanner PWA. Reads the daily scan JSON files from a private GitHub repo. */
 "use strict";
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 const DEFAULT_REPO = "OrT42/Gap-Scanner";
 const LS = {
   token: "gs.token", repo: "gs.repo", days: "gs.days", day: (d) => `gs.day.${d}`,
@@ -71,6 +71,54 @@ function toast(msg) {
 }
 const settings = () => ({ token: localStorage.getItem(LS.token) || "", repo: localStorage.getItem(LS.repo) || DEFAULT_REPO });
 
+/* ---------------- market clock (New York) ---------------- */
+function nyNow() {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23", weekday: "short",
+  }).formatToParts(new Date()).map((p) => [p.type, p.value]));
+  return {
+    date: `${parts.year}-${parts.month}-${parts.day}`,
+    min: Number(parts.hour) * 60 + Number(parts.minute),
+    weekend: parts.weekday === "Sat" || parts.weekday === "Sun",
+  };
+}
+const OPEN_MIN = 9 * 60 + 30, CLOSE_MIN = 16 * 60;
+
+/* ---------------- tracking (the locked list during the session) ---------------- */
+const tq = (r) => state.data?.tracking?.quotes?.[r.symbol] || null;
+const withGap = (r, q) => (r.direction === "up" ? q.change_from_open_pct : -q.change_from_open_pct);
+const STATUS = {
+  holding: { t: "ממשיכה בכיוון הגאפ", c: "good", i: "✅" },
+  fading: { t: "חוזרת נגד הגאפ", c: "bad", i: "↩" },
+  filled: { t: "הגאפ נסגר", c: "bad", i: "⛔" },
+};
+
+function sparkline(r, q, h = 56) {
+  const pts = q.series || [];
+  if (pts.length < 2) return "";
+  const W = 300, slot = (t) => { const [hh, mm] = t.split(":").map(Number); return (hh * 60 + mm - OPEN_MIN) / 5; };
+  const vals = pts.map((p) => p[1]).concat([r.prev_close, q.open]);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const pad = (hi - lo) * 0.08 || 0.01; lo -= pad; hi += pad;
+  const x = (t) => (Math.min(Math.max(slot(t), 0), 77) / 77) * W;
+  const y = (v) => h - ((v - lo) / (hi - lo)) * h;
+  const line = pts.map((p) => `${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join(" ");
+  const last = pts[pts.length - 1];
+  const up = q.price >= q.open;
+  const color = up ? "var(--up)" : "var(--down)";
+  const area = `${x(pts[0][0]).toFixed(1)},${h} ${line} ${x(last[0]).toFixed(1)},${h}`;
+  return `
+  <svg class="spark" viewBox="0 0 ${W} ${h}" preserveAspectRatio="none" style="height:${h}px" aria-hidden="true">
+    <polygon points="${area}" fill="${color}" opacity=".10"></polygon>
+    <line x1="0" x2="${W}" y1="${y(r.prev_close).toFixed(1)}" y2="${y(r.prev_close).toFixed(1)}" class="ref-close"></line>
+    <line x1="0" x2="${W}" y1="${y(q.open).toFixed(1)}" y2="${y(q.open).toFixed(1)}" class="ref-open"></line>
+    <polyline points="${line}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"></polyline>
+    <circle cx="${x(last[0]).toFixed(1)}" cy="${y(last[1]).toFixed(1)}" r="3.5" fill="${color}"></circle>
+  </svg>
+  <div class="spark-axis ltr"><span>09:30</span><span class="muted" dir="rtl">קו מלא: פתיחה · מקווקו: סגירה קודמת</span><span>16:00</span></div>`;
+}
+
 /* ---------------- GitHub API ---------------- */
 async function gh(path, raw = false, { method = "GET", body } = {}) {
   const { token, repo } = settings();
@@ -127,13 +175,17 @@ async function scanNow() {
       render();
       return toast("הסריקה נכשלה. אפשר לראות את הפרטים ב-GitHub ← Actions.");
     }
-    const before = state.days[0]?.date && readJSON(LS.day(state.days[0].date), null)?.data?.generated_at;
+    const stamp = (d) => d && `${d.generated_at}|${d.tracking?.updated_at || ""}`;
+    const before = state.days[0]?.date && stamp(readJSON(LS.day(state.days[0].date), null)?.data);
+    const mode = buttonMode();
     state.current = null;  // jump to the newest day
     await load();
-    const fresh = state.data && state.data.generated_at !== before && new Date(state.data.generated_at).getTime() >= t0 - 120000;
-    return toast(fresh
-      ? `הסריקה עודכנה · ${state.data.rows.length} מניות`
-      : "אין סריקה חדשה: השוק סגור היום, או שהטרום-מסחר עוד לא התחיל (מ-11:05 שעון ישראל בחורף).");
+    const fresh = state.data && stamp(state.data) !== before;
+    if (!fresh) return toast("אין עדכון חדש: השוק סגור היום, או שהטרום-מסחר עוד לא התחיל (מ-11:05 שעון ישראל בחורף).");
+    const t = state.data.tracking;
+    return toast(t && mode !== "scan"
+      ? (t.session === "closed" ? "המסחר נסגר · מחירי סגירה עודכנו" : `המחירים עודכנו · נכון ל-${t.as_of} ניו יורק`)
+      : `הסריקה עודכנה · ${state.data.rows.length} מניות`);
   }
   state.scan = null;
   render();
@@ -158,8 +210,16 @@ function showActionsHelp() {
     </div>`);
 }
 
+function buttonMode() {
+  const ny = nyNow();
+  const today = state.current === ny.date ? state.data : readJSON(LS.day(ny.date), null)?.data;
+  if (ny.weekend || ny.min < OPEN_MIN) return "scan";
+  if (today?.tracking?.session === "closed") return "closed";
+  return "track";
+}
+
 function scanLabel() {
-  if (!state.scan) return "⚡ סרוק עכשיו";
+  if (!state.scan) return { scan: "⚡ סרוק עכשיו", track: "↻ עדכן מחירים", closed: "✓ המסחר נסגר" }[buttonMode()];
   const sec = Math.round((Date.now() - state.scan.since) / 1000);
   const t = sec < 60 ? `${sec} שנ׳` : `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
   return { start: "מפעיל…", queued: `ממתין לתור… ${t}`, running: `סורק… ${t}` }[state.scan.phase];
@@ -262,6 +322,7 @@ function filteredRows() {
   }
   const key = {
     score: (r) => r.score, gap: (r) => Math.abs(r.gap_pct), rvol: (r) => r.rvol || 0,
+    move: (r) => (tq(r) ? withGap(r, tq(r)) : -1e9),
     vol: (r) => r.pm_volume, sym: null,
   }[f.sort];
   if (key) rows.sort((a, b) => key(b) - key(a));
@@ -282,7 +343,7 @@ function topBar() {
   <header class="top">
     <div class="brand"><img src="icons/icon-192.png" alt=""><span>סורק גאפים</span></div>
     <div class="spacer"></div>
-    <button class="scan-btn ${state.scan ? "busy" : ""}" data-act="scan" ${state.scan ? "disabled" : ""}>${scanLabel()}</button>
+    <button class="scan-btn ${state.scan ? "busy" : ""} ${!state.scan && buttonMode() === "closed" ? "done" : ""}" data-act="scan" ${state.scan || buttonMode() === "closed" ? "disabled" : ""}>${scanLabel()}</button>
     <button class="icon-btn ${state.loading ? "spin" : ""}" data-act="refresh" aria-label="רענון"><span>⟳</span></button>
     <button class="icon-btn" data-act="settings" aria-label="הגדרות"><span>⚙</span></button>
   </header>`;
@@ -319,19 +380,23 @@ function mainView() {
       <button class="icon-btn" data-act="newer" ${idx <= 0 ? "disabled" : ""} aria-label="יום הבא"><span>‹</span></button>
     </div>
     <div class="daymeta">
-      ${d.mode === "intraday" ? "במהלך המסחר · גאפ ממחיר הפתיחה" : "טרום-מסחר"} · נתונים עד <span class="ltr num">${esc(d.cutoff)}</span> שעון ניו יורק · עודכן ${esc(ago(d.generated_at))}
+      רשימה מטרום-מסחר עד <span class="ltr num">${esc(d.cutoff)}</span>${d.tracking
+        ? ` · ${d.tracking.session === "closed" ? "מחירי סגירה" : `מחירים נכון ל-<span class="ltr num">${esc(d.tracking.as_of)}</span>`}`
+        : ""} · שעון ניו יורק · עודכן ${esc(ago(d.tracking?.updated_at || d.generated_at))}
     </div>
-    ${isLatest ? `<span class="badge live">● הסריקה האחרונה</span>` : ""}
+    ${d.tracking?.session === "closed" ? `<span class="badge">🔒 המסחר נסגר</span>`
+      : d.tracking ? `<span class="badge live">● מעקב במהלך המסחר</span>`
+      : isLatest ? `<span class="badge live">● הסריקה האחרונה</span>` : ""}
     ${d.replay ? `<span class="badge warn">הרצה חוזרת על יום עבר</span>` : ""}
   </section>
 
-  <section class="stats">
+  ${d.tracking ? trackingStats(rows) : `<section class="stats">
     <div class="stat"><div class="v num">${rows.length}</div><div class="l">עומדות בתנאים</div></div>
     <div class="stat"><div class="v num up">${ups}</div><div class="l">גאפ למעלה ▲</div></div>
     <div class="stat"><div class="v num down">${rows.length - ups}</div><div class="l">גאפ למטה ▼</div></div>
     <div class="stat hide-sm"><div class="v num">${withTrend}</div><div class="l">בכיוון המגמה</div></div>
     <div class="stat hide-sm"><div class="v num">${esc(fmtVol(d.stats?.scanned))}</div><div class="l">מניות נסרקו</div></div>
-  </section>
+  </section>`}
 
   <section class="filters">
     <div class="seg" role="group" aria-label="כיוון">
@@ -344,7 +409,7 @@ function mainView() {
     <span class="grow"></span>
     <input type="search" placeholder="חיפוש מניה" value="${esc(f.q)}" data-act="search" aria-label="חיפוש">
     <select data-act="sort" aria-label="מיון">
-      ${[["score", "מיון: ציון"], ["gap", "מיון: גודל גאפ"], ["rvol", "מיון: נפח יחסי"], ["vol", "מיון: נפח טרום"], ["sym", "מיון: א-ב"]]
+      ${[["score", "מיון: ציון"], ...(d.tracking ? [["move", "מיון: מהפתיחה"]] : []), ["gap", "מיון: גודל גאפ"], ["rvol", "מיון: נפח יחסי"], ["vol", "מיון: נפח טרום"], ["sym", "מיון: א-ב"]]
         .map(([v, l]) => `<option value="${v}" ${f.sort === v ? "selected" : ""}>${l}</option>`).join("")}
     </select>
   </section>
@@ -354,6 +419,19 @@ function mainView() {
     : `<div class="empty">${rows.length ? "אין מניות שמתאימות לסינון שבחרת." : "אף מניה לא עמדה בכל התנאים בבוקר הזה."}</div>`}
 
   <p class="foot">כלי סינון בלבד ואינו ייעוץ השקעות · נתונים: Alpaca (SIP, בעיכוב של 15 דקות) · גרסה ${VERSION}</p>`;
+}
+
+function trackingStats(rows) {
+  const qs = rows.map((r) => [r, tq(r)]).filter(([, q]) => q);
+  const n = (st) => qs.filter(([, q]) => q.status === st).length;
+  const avg = qs.length ? qs.reduce((a, [r, q]) => a + withGap(r, q), 0) / qs.length : null;
+  return `<section class="stats">
+    <div class="stat"><div class="v num">${rows.length}</div><div class="l">ברשימה של היום</div></div>
+    <div class="stat"><div class="v num up">${n("holding")}</div><div class="l">✅ ממשיכות בכיוון הגאפ</div></div>
+    <div class="stat"><div class="v num down">${n("fading")}</div><div class="l">↩ חוזרות</div></div>
+    <div class="stat hide-sm"><div class="v num">${n("filled")}</div><div class="l">⛔ הגאפ נסגר</div></div>
+    <div class="stat hide-sm"><div class="v num ltr ${avg == null ? "" : avg >= 0 ? "up" : "down"}">${avg == null ? "—" : fmtPct(avg, 1)}</div><div class="l">ממוצע בכיוון הגאפ מהפתיחה</div></div>
+  </section>`;
 }
 
 function gapBar(r) {
@@ -376,10 +454,24 @@ function gapBar(r) {
   </div>`;
 }
 
-function intradayChips(r) {
-  const holding = (r.direction === "up") === (r.change_from_open_pct >= 0);
-  return `<span class="chip ${holding ? "good" : "bad"}">מהפתיחה <b class="ltr num">${fmtPct(r.change_from_open_pct, 1)}</b></span>
-    <span class="chip ${r.gap_fill_pct >= 100 ? "bad" : ""}">${r.gap_fill_pct >= 100 ? "הגאפ נסגר" : `סגירת גאפ <b class="ltr num">${Math.round(r.gap_fill_pct)}%</b>`}</span>`;
+function trackingBlock(r) {
+  const q = tq(r);
+  if (!q) return `<div class="chips"><span class="chip">⏳ ממתין לנתוני המסחר (עיכוב של 15 דק׳)</span></div>`;
+  const st = STATUS[q.status];
+  const mv = q.change_from_open_pct;
+  return `
+    <div class="now">
+      <span class="now-px ltr num">${fmtPrice(q.price)}</span>
+      <span class="now-chg ${mv >= 0 ? "up" : "down"}"><span class="ltr num">${mv >= 0 ? "▲" : "▼"} ${fmtPct(mv)}</span> מהפתיחה</span>
+      <span class="muted small">מהסגירה <span class="ltr num">${fmtPct(q.change_from_prev_close_pct)}</span></span>
+    </div>
+    ${sparkline(r, q)}
+    <div class="chips">
+      <span class="chip ${st.c}">${st.i} ${st.t}</span>
+      ${q.status !== "filled" ? `<span class="chip">סגירת גאפ <b class="ltr num">${Math.round(q.gap_fill_pct)}%</b></span>` : ""}
+      <span class="chip">פתיחה <b class="ltr num">${fmtPrice(q.open)}</b></span>
+      <span class="chip">טווח <b class="ltr num">${fmtPrice(q.low)}–${fmtPrice(q.high)}</b></span>
+    </div>`;
 }
 
 function card(r) {
@@ -401,19 +493,17 @@ function card(r) {
     </div>
     <div class="mid">
       <span class="gap-pill ${r.direction} ltr num">${r.direction === "up" ? "▲" : "▼"} ${fmtPct(r.gap_pct)}</span>
-      <span class="px">${r.mode === "intraday"
-        ? `עכשיו <b class="ltr num">${fmtPrice(r.price)}</b> · פתיחה <span class="ltr num">${fmtPrice(r.open)}</span>`
-        : `טרום <b class="ltr num">${fmtPrice(r.price)}</b>`} · סגירה <span class="ltr num">${fmtPrice(r.prev_close)}</span></span>
+      <span class="px">טרום <b class="ltr num">${fmtPrice(r.price)}</b> · סגירה <span class="ltr num">${fmtPrice(r.prev_close)}</span></span>
     </div>
+    ${state.data?.tracking ? trackingBlock(r) : `
     ${gapBar(r)}
     <div class="chips">
       <span class="chip">נפח יחסי <b class="ltr num">${r.rvol ? r.rvol.toFixed(1) + "x" : "—"}</b></span>
-      <span class="chip">${r.mode === "intraday" ? "נפח" : "נפח טרום"} <b class="ltr num">${fmtVol(r.volume ?? r.pm_volume)}</b></span>
-      ${r.mode === "intraday" ? intradayChips(r) : ""}
+      <span class="chip">נפח טרום <b class="ltr num">${fmtVol(r.volume ?? r.pm_volume)}</b></span>
       <span class="chip ${withTrend ? "good" : against ? "bad" : ""}">מגמה ${TREND_HE[r.trend] || "—"}${withTrend ? " ✓" : ""}</span>
       ${r.spread_pct != null ? `<span class="chip">ספרד <b class="ltr num">${r.spread_pct.toFixed(2)}%</b></span>` : ""}
     </div>
-    ${headline ? `<div class="headline">📰 <span dir="auto">${esc(headline)}</span></div>` : ""}
+    ${headline ? `<div class="headline">📰 <span dir="auto">${esc(headline)}</span></div>` : ""}`}
   </article>`;
 }
 
@@ -424,17 +514,20 @@ function openDetail(sym) {
   const cfg = state.data.config;
   const parts = scoreParts(r, cfg);
   const watched = state.watch.has(r.symbol);
+  const q = tq(r);
+  const cur = q ? q.price : r.price;
   const levels = [
     { n: "גבוה טרום-מסחר", v: r.pm_high },
-    { n: r.mode === "intraday" ? "מחיר עכשיו" : "מחיר טרום-מסחר", v: r.price, cur: true },
-    { n: "פתיחה", v: r.open },
-    { n: "גבוה יומי", v: r.day_high },
-    { n: "נמוך יומי", v: r.day_low },
+    q ? { n: "מחיר טרום-מסחר", v: r.price } : null,
+    { n: q ? (state.data.tracking.session === "closed" ? "מחיר סגירה" : "מחיר עכשיו") : "מחיר טרום-מסחר", v: cur, cur: true },
+    { n: "פתיחה", v: q?.open },
+    { n: "גבוה יומי", v: q?.high },
+    { n: "נמוך יומי", v: q?.low },
     { n: "נמוך טרום-מסחר", v: r.pm_low },
     { n: "סגירה קודמת", v: r.prev_close },
     { n: `ממוצע נע ${cfg?.trend?.sma_short ?? 20}`, v: r.sma_short },
     { n: `ממוצע נע ${cfg?.trend?.sma_long ?? 50}`, v: r.sma_long },
-  ].filter((l) => l.v != null).sort((a, b) => b.v - a.v);
+  ].filter((l) => l && l.v != null).sort((a, b) => b.v - a.v);
   const tv = `https://s.tradingview.com/widgetembed/?symbol=${encodeURIComponent(r.symbol)}&interval=5&theme=${
     matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"
   }&style=1&locale=he_IL&timezone=America%2FNew_York&hide_side_toolbar=1&allow_symbol_change=0&withdateranges=1&saveimage=0`;
@@ -454,16 +547,24 @@ function openDetail(sym) {
     <div class="body">
       <div class="chart"><iframe src="${tv}" title="גרף ${esc(r.symbol)}" loading="lazy" allowfullscreen></iframe></div>
 
+      ${q ? `<div>
+        <h3>מהלך היום · ${state.data.tracking.session === "closed" ? "נסגר" : `נכון ל-<span class="ltr num">${esc(q.last_time)}</span>`}
+          · <span class="${STATUS[q.status].c === "good" ? "up" : "down"}">${STATUS[q.status].i} ${STATUS[q.status].t}</span></h3>
+        <div class="spark-big">${sparkline(r, q, 150)}</div>
+      </div>
       <div class="kv">
-        <div><div class="l">${r.mode === "intraday" ? "מחיר" : "מחיר טרום"} (${esc(r.pm_last_time || "")})</div><div class="v ltr num">${fmtPrice(r.price)}</div></div>
-        ${r.mode === "intraday" ? `
-        <div><div class="l">פתיחה</div><div class="v ltr num">${fmtPrice(r.open)}</div></div>
-        <div><div class="l">שינוי מהפתיחה</div><div class="v ltr num ${r.change_from_open_pct >= 0 ? "up" : "down"}">${fmtPct(r.change_from_open_pct)}</div></div>
-        <div><div class="l">סגירת הגאפ</div><div class="v ltr num">${Math.round(r.gap_fill_pct)}%</div></div>
-        <div><div class="l">נפח מ-04:00</div><div class="v ltr num">${fmtVol(r.volume)}</div></div>
-        <div><div class="l">טווח יומי</div><div class="v ltr num">${fmtPrice(r.day_low)}–${fmtPrice(r.day_high)}</div></div>` : ""}
+        <div><div class="l">${state.data.tracking.session === "closed" ? "מחיר סגירה" : "מחיר עכשיו"}</div><div class="v ltr num">${fmtPrice(q.price)}</div></div>
+        <div><div class="l">שינוי מהפתיחה</div><div class="v ltr num ${q.change_from_open_pct >= 0 ? "up" : "down"}">${fmtPct(q.change_from_open_pct)}</div></div>
+        <div><div class="l">שינוי מהסגירה הקודמת</div><div class="v ltr num ${q.change_from_prev_close_pct >= 0 ? "up" : "down"}">${fmtPct(q.change_from_prev_close_pct)}</div></div>
+        <div><div class="l">פתיחה</div><div class="v ltr num">${fmtPrice(q.open)}</div></div>
+        <div><div class="l">גאפ בפתיחה</div><div class="v ltr num">${fmtPct(q.open_gap_pct)}</div></div>
+        <div><div class="l">סגירת הגאפ</div><div class="v ltr num">${Math.min(Math.round(q.gap_fill_pct), 100)}%</div></div>
+      </div>` : ""}
+      <h3 style="margin-bottom:-8px">נתוני הסריקה (טרום-מסחר)</h3>
+      <div class="kv">
+        <div><div class="l">מחיר טרום (${esc(r.pm_last_time || "")})</div><div class="v ltr num">${fmtPrice(r.price)}</div></div>
         <div><div class="l">סגירה קודמת</div><div class="v ltr num">${fmtPrice(r.prev_close)}</div></div>
-        <div><div class="l">פער בדולרים</div><div class="v ltr num ${r.direction}">${fmtPrice((r.mode === "intraday" ? r.open : r.price) - r.prev_close)}</div></div>
+        <div><div class="l">פער בדולרים</div><div class="v ltr num ${r.direction}">${fmtPrice(r.price - r.prev_close)}</div></div>
         <div><div class="l">נפח טרום-מסחר</div><div class="v ltr num">${fmtVol(r.pm_volume)}</div></div>
         <div><div class="l">נפח יחסי</div><div class="v ltr num">${r.rvol ? r.rvol.toFixed(1) + "x" : "—"}</div></div>
         <div><div class="l">נפח יומי ממוצע</div><div class="v ltr num">${fmtVol(r.avg_volume)}</div></div>
@@ -477,7 +578,7 @@ function openDetail(sym) {
         <div class="levels">${levels.map((l) => `
           <div class="lv ${l.cur ? "cur" : ""}"><span class="n">${esc(l.n)}</span>
             <span class="ltr num">${fmtPrice(l.v)}</span>
-            <span class="ltr num muted" style="min-width:64px;text-align:left">${l.cur ? "" : fmtPct(((l.v - r.price) / r.price) * 100, 1)}</span>
+            <span class="ltr num muted" style="min-width:64px;text-align:left">${l.cur ? "" : fmtPct(((l.v - cur) / cur) * 100, 1)}</span>
           </div>`).join("")}
         </div>
       </div>
@@ -688,6 +789,14 @@ function bindMain(root) {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && settings().token && !state.loading) load({ quiet: true });
 });
+setInterval(() => {
+  const ny = nyNow();
+  const inSession = !ny.weekend && ny.min >= OPEN_MIN && ny.min <= CLOSE_MIN + 30;
+  if (inSession && document.visibilityState === "visible" && settings().token && !state.loading && !state.scan) {
+    load({ quiet: true });
+  }
+}, 120000);
+
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
 }
