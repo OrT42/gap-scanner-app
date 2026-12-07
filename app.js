@@ -1,7 +1,7 @@
 /* Gap Scanner PWA. Reads the daily scan JSON files from a private GitHub repo. */
 "use strict";
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 const DEFAULT_REPO = "OrT42/Gap-Scanner";
 const LS = {
   token: "gs.token", repo: "gs.repo", days: "gs.days", day: (d) => `gs.day.${d}`,
@@ -16,6 +16,7 @@ const state = {
   offline: false,
   loading: false,
   error: null,
+  scan: null,          // {phase: "start"|"queued"|"running", since: ms} while a scan-now run is going
   filters: Object.assign(
     { dir: "all", trend: false, news: false, watch: false, sort: "score", q: "" },
     readJSON(LS.filters, {})
@@ -71,14 +72,17 @@ function toast(msg) {
 const settings = () => ({ token: localStorage.getItem(LS.token) || "", repo: localStorage.getItem(LS.repo) || DEFAULT_REPO });
 
 /* ---------------- GitHub API ---------------- */
-async function gh(path, raw = false) {
+async function gh(path, raw = false, { method = "GET", body } = {}) {
   const { token, repo } = settings();
   const res = await fetch(`https://api.github.com/repos/${repo}/${path}`, {
+    method,
     headers: {
       Authorization: `Bearer ${token}`,
       Accept: raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
       "X-GitHub-Api-Version": "2022-11-28",
+      ...(body ? { "Content-Type": "application/json" } : {}),
     },
+    body: body ? JSON.stringify(body) : undefined,
     cache: "no-store",
   });
   if (!res.ok) {
@@ -86,7 +90,79 @@ async function gh(path, raw = false) {
     err.status = res.status;
     throw err;
   }
-  return res.json();
+  return res.status === 204 ? null : res.json();
+}
+
+/* ---------------- scan now (runs the scanner on GitHub Actions) ---------------- */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function scanNow() {
+  if (state.scan) return;
+  const t0 = Date.now();
+  state.scan = { phase: "start", since: t0 };
+  render();
+  try {
+    await gh("actions/workflows/scan.yml/dispatches", false, { method: "POST", body: { ref: "main" } });
+  } catch (e) {
+    state.scan = null;
+    render();
+    if (e.status === 403 || e.status === 404) return showActionsHelp();
+    return toast(navigator.onLine ? "לא הצלחתי להפעיל סריקה." : "אין חיבור לאינטרנט.");
+  }
+  let run = null;
+  while (Date.now() - t0 < 8 * 60 * 1000) {
+    await sleep(run ? 7000 : 4000);
+    try {
+      const res = await gh("actions/workflows/scan.yml/runs?event=workflow_dispatch&per_page=5");
+      run = (res.workflow_runs || []).find((r) => new Date(r.created_at).getTime() >= t0 - 60000) || run;
+    } catch { continue; }
+    if (!run) continue;
+    if (run.status !== "completed") {
+      state.scan = { phase: run.status === "in_progress" ? "running" : "queued", since: t0 };
+      render();
+      continue;
+    }
+    state.scan = null;
+    if (run.conclusion !== "success") {
+      render();
+      return toast("הסריקה נכשלה. אפשר לראות את הפרטים ב-GitHub ← Actions.");
+    }
+    const before = state.days[0]?.date && readJSON(LS.day(state.days[0].date), null)?.data?.generated_at;
+    state.current = null;  // jump to the newest day
+    await load();
+    const fresh = state.data && state.data.generated_at !== before && new Date(state.data.generated_at).getTime() >= t0 - 120000;
+    return toast(fresh
+      ? `הסריקה עודכנה · ${state.data.rows.length} מניות`
+      : "אין סריקה חדשה: השוק סגור היום, או שהטרום-מסחר עוד לא התחיל (מ-11:05 שעון ישראל בחורף).");
+  }
+  state.scan = null;
+  render();
+  toast("הסריקה לוקחת יותר מהרגיל. אפשר לרענן בעוד כמה דקות.");
+}
+
+function showActionsHelp() {
+  openSheet(`
+    <header><div class="title"><div class="sym">צריך עוד הרשאה אחת</div></div>
+      <button class="icon-btn" data-act="close" aria-label="סגירה"><span>✕</span></button></header>
+    <div class="body">
+      <div class="panel" style="margin:0">
+        <p style="margin-top:0">כדי שהכפתור <b>סרוק עכשיו</b> יוכל להפעיל את הסורק, הטוקן צריך הרשאה ל-Actions. לא צריך טוקן חדש, רק לערוך את הקיים:</p>
+        <ol>
+          <li>נכנסים ל-<a href="https://github.com/settings/personal-access-tokens" target="_blank" rel="noopener">רשימת הטוקנים ב-GitHub</a> ולוחצים על <code>gap-scanner-app</code>.</li>
+          <li>לוחצים <b>Edit</b>.</li>
+          <li>תחת <b>Permissions</b> ← <b>Repositories</b> ← <b>+ Add permissions</b> בוחרים <b>Actions</b>, ומשנים אותה ל-<code>Read and write</code>.</li>
+          <li>לוחצים <b>Update</b> למטה. הטוקן נשאר אותו טוקן, אין צורך להדביק אותו שוב.</li>
+        </ol>
+        <small class="muted">ההרשאה הזו מאפשרת רק להפעיל את הסורק ולראות את מצב ההרצות, בריפו Gap-Scanner בלבד.</small>
+      </div>
+    </div>`);
+}
+
+function scanLabel() {
+  if (!state.scan) return "⚡ סרוק עכשיו";
+  const sec = Math.round((Date.now() - state.scan.since) / 1000);
+  const t = sec < 60 ? `${sec} שנ׳` : `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+  return { start: "מפעיל…", queued: `ממתין לתור… ${t}`, running: `סורק… ${t}` }[state.scan.phase];
 }
 
 async function fetchDays() {
@@ -206,6 +282,7 @@ function topBar() {
   <header class="top">
     <div class="brand"><img src="icons/icon-192.png" alt=""><span>סורק גאפים</span></div>
     <div class="spacer"></div>
+    <button class="scan-btn ${state.scan ? "busy" : ""}" data-act="scan" ${state.scan ? "disabled" : ""}>${scanLabel()}</button>
     <button class="icon-btn ${state.loading ? "spin" : ""}" data-act="refresh" aria-label="רענון"><span>⟳</span></button>
     <button class="icon-btn" data-act="settings" aria-label="הגדרות"><span>⚙</span></button>
   </header>`;
@@ -242,7 +319,7 @@ function mainView() {
       <button class="icon-btn" data-act="newer" ${idx <= 0 ? "disabled" : ""} aria-label="יום הבא"><span>‹</span></button>
     </div>
     <div class="daymeta">
-      טרום-מסחר עד <span class="ltr num">${esc(d.cutoff)}</span> שעון ניו יורק · עודכן ${esc(ago(d.generated_at))}
+      ${d.mode === "intraday" ? "במהלך המסחר · גאפ ממחיר הפתיחה" : "טרום-מסחר"} · נתונים עד <span class="ltr num">${esc(d.cutoff)}</span> שעון ניו יורק · עודכן ${esc(ago(d.generated_at))}
     </div>
     ${isLatest ? `<span class="badge live">● הסריקה האחרונה</span>` : ""}
     ${d.replay ? `<span class="badge warn">הרצה חוזרת על יום עבר</span>` : ""}
@@ -280,12 +357,14 @@ function mainView() {
 }
 
 function gapBar(r) {
-  const lo = Math.min(r.pm_low ?? r.price, r.prev_close, r.price);
-  const hi = Math.max(r.pm_high ?? r.price, r.prev_close, r.price);
+  const lows = [r.pm_low, r.day_low, r.price].filter((v) => v != null);
+  const highs = [r.pm_high, r.day_high, r.price].filter((v) => v != null);
+  const rl = Math.min(...lows), rh = Math.max(...highs);
+  const lo = Math.min(rl, r.prev_close), hi = Math.max(rh, r.prev_close);
   const span = hi - lo || 1;
   const pos = (v) => ((v - lo) / span) * 100;
   const a = pos(r.prev_close), b = pos(r.price);
-  const pl = pos(r.pm_low ?? r.price), ph = pos(r.pm_high ?? r.price);
+  const pl = pos(rl), ph = pos(rh);
   return `
   <div class="gapbar" aria-hidden="true">
     <div class="track"></div>
@@ -295,6 +374,12 @@ function gapBar(r) {
     <div class="dot ${r.direction}" style="left:${b}%"></div>
     <div class="lbl" style="left:${Math.min(Math.max(a, 8), 92)}%">סגירה ${fmtPrice(r.prev_close)}</div>
   </div>`;
+}
+
+function intradayChips(r) {
+  const holding = (r.direction === "up") === (r.change_from_open_pct >= 0);
+  return `<span class="chip ${holding ? "good" : "bad"}">מהפתיחה <b class="ltr num">${fmtPct(r.change_from_open_pct, 1)}</b></span>
+    <span class="chip ${r.gap_fill_pct >= 100 ? "bad" : ""}">${r.gap_fill_pct >= 100 ? "הגאפ נסגר" : `סגירת גאפ <b class="ltr num">${Math.round(r.gap_fill_pct)}%</b>`}</span>`;
 }
 
 function card(r) {
@@ -316,12 +401,15 @@ function card(r) {
     </div>
     <div class="mid">
       <span class="gap-pill ${r.direction} ltr num">${r.direction === "up" ? "▲" : "▼"} ${fmtPct(r.gap_pct)}</span>
-      <span class="px">טרום <b class="ltr num">${fmtPrice(r.price)}</b> · סגירה <span class="ltr num">${fmtPrice(r.prev_close)}</span></span>
+      <span class="px">${r.mode === "intraday"
+        ? `עכשיו <b class="ltr num">${fmtPrice(r.price)}</b> · פתיחה <span class="ltr num">${fmtPrice(r.open)}</span>`
+        : `טרום <b class="ltr num">${fmtPrice(r.price)}</b>`} · סגירה <span class="ltr num">${fmtPrice(r.prev_close)}</span></span>
     </div>
     ${gapBar(r)}
     <div class="chips">
       <span class="chip">נפח יחסי <b class="ltr num">${r.rvol ? r.rvol.toFixed(1) + "x" : "—"}</b></span>
-      <span class="chip">נפח טרום <b class="ltr num">${fmtVol(r.pm_volume)}</b></span>
+      <span class="chip">${r.mode === "intraday" ? "נפח" : "נפח טרום"} <b class="ltr num">${fmtVol(r.volume ?? r.pm_volume)}</b></span>
+      ${r.mode === "intraday" ? intradayChips(r) : ""}
       <span class="chip ${withTrend ? "good" : against ? "bad" : ""}">מגמה ${TREND_HE[r.trend] || "—"}${withTrend ? " ✓" : ""}</span>
       ${r.spread_pct != null ? `<span class="chip">ספרד <b class="ltr num">${r.spread_pct.toFixed(2)}%</b></span>` : ""}
     </div>
@@ -338,7 +426,10 @@ function openDetail(sym) {
   const watched = state.watch.has(r.symbol);
   const levels = [
     { n: "גבוה טרום-מסחר", v: r.pm_high },
-    { n: "מחיר טרום-מסחר", v: r.price, cur: true },
+    { n: r.mode === "intraday" ? "מחיר עכשיו" : "מחיר טרום-מסחר", v: r.price, cur: true },
+    { n: "פתיחה", v: r.open },
+    { n: "גבוה יומי", v: r.day_high },
+    { n: "נמוך יומי", v: r.day_low },
     { n: "נמוך טרום-מסחר", v: r.pm_low },
     { n: "סגירה קודמת", v: r.prev_close },
     { n: `ממוצע נע ${cfg?.trend?.sma_short ?? 20}`, v: r.sma_short },
@@ -364,9 +455,15 @@ function openDetail(sym) {
       <div class="chart"><iframe src="${tv}" title="גרף ${esc(r.symbol)}" loading="lazy" allowfullscreen></iframe></div>
 
       <div class="kv">
-        <div><div class="l">מחיר טרום (${esc(r.pm_last_time || "")})</div><div class="v ltr num">${fmtPrice(r.price)}</div></div>
+        <div><div class="l">${r.mode === "intraday" ? "מחיר" : "מחיר טרום"} (${esc(r.pm_last_time || "")})</div><div class="v ltr num">${fmtPrice(r.price)}</div></div>
+        ${r.mode === "intraday" ? `
+        <div><div class="l">פתיחה</div><div class="v ltr num">${fmtPrice(r.open)}</div></div>
+        <div><div class="l">שינוי מהפתיחה</div><div class="v ltr num ${r.change_from_open_pct >= 0 ? "up" : "down"}">${fmtPct(r.change_from_open_pct)}</div></div>
+        <div><div class="l">סגירת הגאפ</div><div class="v ltr num">${Math.round(r.gap_fill_pct)}%</div></div>
+        <div><div class="l">נפח מ-04:00</div><div class="v ltr num">${fmtVol(r.volume)}</div></div>
+        <div><div class="l">טווח יומי</div><div class="v ltr num">${fmtPrice(r.day_low)}–${fmtPrice(r.day_high)}</div></div>` : ""}
         <div><div class="l">סגירה קודמת</div><div class="v ltr num">${fmtPrice(r.prev_close)}</div></div>
-        <div><div class="l">פער בדולרים</div><div class="v ltr num ${r.direction}">${fmtPrice(r.price - r.prev_close)}</div></div>
+        <div><div class="l">פער בדולרים</div><div class="v ltr num ${r.direction}">${fmtPrice((r.mode === "intraday" ? r.open : r.price) - r.prev_close)}</div></div>
         <div><div class="l">נפח טרום-מסחר</div><div class="v ltr num">${fmtVol(r.pm_volume)}</div></div>
         <div><div class="l">נפח יחסי</div><div class="v ltr num">${r.rvol ? r.rvol.toFixed(1) + "x" : "—"}</div></div>
         <div><div class="l">נפח יומי ממוצע</div><div class="v ltr num">${fmtVol(r.avg_volume)}</div></div>
@@ -445,7 +542,7 @@ function tokenHelp() {
     <li>במחשב או בדפדפן, נכנסים ל-<a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">יצירת טוקן ב-GitHub</a>.</li>
     <li><b>Token name:</b> <code>gap-scanner-app</code> · <b>Expiration:</b> שנה.</li>
     <li><b>Repository access:</b> <code>Only select repositories</code> ← <code>${repo.split("/")[1] || repo}</code>.</li>
-    <li><b>Permissions</b> ← <b>Repository permissions</b> ← <b>Contents</b>: <code>Read-only</code>. שום הרשאה אחרת.</li>
+    <li><b>Permissions</b> ← <b>Repositories</b> ← <b>+ Add permissions</b>: <b>Contents</b> <code>Read-only</code>, ו-<b>Actions</b> <code>Read and write</code> (בשביל הכפתור סרוק עכשיו). שום הרשאה אחרת.</li>
     <li><b>Generate token</b>, מעתיקים את הטוקן (מתחיל ב-<code>github_pat_</code>) ומדביקים כאן.</li>
   </ol>
   <small class="muted">הטוקן נשמר רק במכשיר הזה, ויכול רק לקרוא את הריפו של התוצאות.</small>`;
@@ -551,6 +648,7 @@ function bindMain(root) {
     const act = t.closest("[data-act]")?.dataset.act;
     if (act === "refresh") return load({ quiet: false });
     if (act === "settings") return openSettings();
+    if (act === "scan") return scanNow();
     if (act === "older" || act === "newer") {
       const i = state.days.findIndex((x) => x.date === state.current) + (act === "older" ? 1 : -1);
       if (state.days[i]) load({ day: state.days[i].date });

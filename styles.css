@@ -212,3 +212,10 @@ code { background: var(--panel-2); padding: 1px 6px; border-radius: 6px; font-si
   transition: transform .25s ease; font-weight: 600; box-shadow: var(--shadow); max-width: 90vw;
 }
 #toast.show { transform: translateX(-50%) translateY(0); }
+
+.scan-btn {
+  height: 42px; padding: 0 16px; border-radius: 12px; border: 1px solid var(--accent);
+  background: var(--accent); color: #fff; font-weight: 700; white-space: nowrap;
+}
+.scan-btn:active { transform: scale(.97); }
+.scan-btn.busy { background: var(--accent-bg); color: var(--accent); cursor: progress; }
