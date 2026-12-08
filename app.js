@@ -1,7 +1,7 @@
 /* Gap Scanner PWA. Reads the daily scan JSON files from a private GitHub repo. */
 "use strict";
 
-const VERSION = "1.3.0";
+const VERSION = "1.4.0";
 const DEFAULT_REPO = "OrT42/Gap-Scanner";
 const LS = {
   token: "gs.token", repo: "gs.repo", days: "gs.days", day: (d) => `gs.day.${d}`,
@@ -110,7 +110,18 @@ function setupChip(r, q) {
   const detail = su.entry != null
     ? ` <b class="ltr num">${esc(su.time)} @ ${fmtPrice(su.entry)}</b>${su.result_pct != null ? ` <span class="ltr num ${su.result_pct >= 0 ? "up" : "down"}">${fmtPct(su.result_pct)}</span>` : ""}`
     : "";
-  return `<span class="chip ${x.c}">${x.i} ${x.t}${detail}</span>`;
+  return `<span class="chip ${x.c}">${x.i} ${x.t}${detail}</span>${spyChip(su)}`;
+}
+
+// SPY's 5-minute candle at the entry minute. Barak: no long while SPY is red (or short while green).
+const SPY_CANDLE = { green: ["🟢", "ירוק"], red: ["🔴", "אדום"], flat: ["⚪", "שטוח"] };
+function spyChip(su) {
+  const m = su?.market;
+  if (!m || !SPY_CANDLE[m.candle]) return "";
+  const [dot, word] = SPY_CANDLE[m.candle];
+  const cls = m.aligned === true ? "good" : m.aligned === false ? "bad" : "";
+  const title = m.aligned === false ? "ברק: לא נכנסים נגד הנר של SPY" : "נר 5 הדקות של SPY ברגע הכניסה";
+  return `<span class="chip ${cls}" title="${title}">${m.aligned === false ? "⚠ " : ""}SPY ${dot} ${word} בכניסה</span>`;
 }
 
 // Barak's rules that the scan marks on each stock.
@@ -627,9 +638,10 @@ function openDetail(sym) {
           ${q.setup.entry != null ? `
           <div><div class="l">שעה ומחיר כניסה</div><div class="v ltr num">${esc(q.setup.time)} @ ${fmtPrice(q.setup.entry)}</div></div>
           <div><div class="l">סטופ (${r.direction === "up" ? "מתחת לנמוך" : "מעל הגבוה"})</div><div class="v ltr num">${fmtPrice(q.setup.stop)}</div></div>
-          <div><div class="l">מאז הכניסה</div><div class="v ltr num ${q.setup.result_pct >= 0 ? "up" : "down"}">${fmtPct(q.setup.result_pct)}</div></div>` : ""}
+          <div><div class="l">מאז הכניסה</div><div class="v ltr num ${q.setup.result_pct >= 0 ? "up" : "down"}">${fmtPct(q.setup.result_pct)}</div></div>
+          ${q.setup.market && SPY_CANDLE[q.setup.market.candle] ? `<div><div class="l">נר SPY בכניסה (5 דק׳, <span class="ltr">${esc(q.setup.market.candle_time)}</span>)</div><div class="v ${q.setup.market.aligned === true ? "up" : q.setup.market.aligned === false ? "down" : ""}">${SPY_CANDLE[q.setup.market.candle].join(" ")}${q.setup.market.aligned === false ? " · נגד העסקה" : q.setup.market.aligned ? " · תומך" : ""}</div></div>` : ""}` : ""}
         </div>
-        <p class="muted small">זיהוי אוטומטי בנרות של דקה, ב-30 הדקות הראשונות: קודם נר נגד הגאפ, ואז הנר הראשון בכיוון הגאפ. ברק לא נכנס כשהמניה רצה ישר מהפתיחה. זו המחשה בדיעבד (עיכוב 15 דק׳), לא איתות למסחר.</p>
+        <p class="muted small">זיהוי אוטומטי בנרות של דקה, ב-30 הדקות הראשונות: קודם נר נגד הגאפ, ואז הנר הראשון בכיוון הגאפ. ברק לא נכנס כשהמניה רצה ישר מהפתיחה, וגם לא בלונג כש-SPY בנר אדום (או בשורט כשהוא ירוק). זו המחשה בדיעבד (עיכוב 15 דק׳), לא איתות למסחר.</p>
       </div>` : ""}` : ""}
       <h3 style="margin-bottom:-8px">נתוני הסריקה (טרום-מסחר)</h3>
       <div class="kv">
