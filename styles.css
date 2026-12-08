@@ -209,9 +209,10 @@ code { background: var(--panel-2); padding: 1px 6px; border-radius: 6px; font-si
 #toast {
   position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(120px);
   background: var(--ink); color: var(--bg); padding: 11px 18px; border-radius: 12px; z-index: 80;
-  transition: transform .25s ease; font-weight: 600; box-shadow: var(--shadow); max-width: 90vw;
+  transition: transform .25s ease, opacity .25s, visibility .25s; font-weight: 600; box-shadow: var(--shadow); max-width: 90vw;
 }
-#toast.show { transform: translateX(-50%) translateY(0); }
+#toast { opacity: 0; visibility: hidden; }
+#toast.show { transform: translateX(-50%) translateY(0); opacity: 1; visibility: visible; }
 
 .scan-btn {
   height: 42px; padding: 0 16px; border-radius: 12px; border: 1px solid var(--accent);
@@ -224,6 +225,7 @@ code { background: var(--panel-2); padding: 1px 6px; border-radius: 6px; font-si
 .now { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .now-px { font-size: 1.6rem; font-weight: 800; }
 .now-chg { font-weight: 700; }
+.now-sub { flex-basis: 100%; margin-top: -6px; }
 .small { font-size: .82rem; }
 .spark { width: 100%; display: block; overflow: visible; }
 .spark .ref-close { stroke: var(--faint); stroke-dasharray: 4 4; stroke-width: 1; vector-effect: non-scaling-stroke; }
@@ -242,6 +244,9 @@ code { background: var(--panel-2); padding: 1px 6px; border-radius: 6px; font-si
 .scorebar .r.neg .bar i { background: var(--down); }
 
 .dropped { margin-top: 18px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; }
-.dropped summary { cursor: pointer; color: var(--muted); font-size: .9rem; min-height: 32px; display: flex; align-items: center; }
+.dropped summary { cursor: pointer; color: var(--muted); font-size: .9rem; min-height: 32px; display: flex; align-items: center; gap: 8px; list-style: none; }
+.dropped summary::-webkit-details-marker { display: none; }
+.dropped summary::before { content: "◂"; transition: transform .15s; }
+.dropped[open] summary::before { transform: rotate(-90deg); }
 .drows { display: grid; gap: 6px; margin-top: 8px; }
 .drow { display: grid; grid-template-columns: 4.5em 5.5em minmax(0, 1fr); gap: 10px; align-items: baseline; font-size: .9rem; }

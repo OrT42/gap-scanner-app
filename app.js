@@ -1,7 +1,7 @@
 /* Gap Scanner PWA. Reads the daily scan JSON files from a private GitHub repo. */
 "use strict";
 
-const VERSION = "1.5.1";
+const VERSION = "1.5.2";
 const DEFAULT_REPO = "OrT42/Gap-Scanner";
 const LS = {
   token: "gs.token", repo: "gs.repo", days: "gs.days", day: (d) => `gs.day.${d}`,
@@ -99,7 +99,7 @@ const SETUP = {
   signal: { t: "נקודת כניסה", c: "good", i: "🎯" },
   target: { t: "הגיעה ליעד 1:1", c: "good", i: "🏁" },
   stopped: { t: "יצאה בסטופ", c: "bad", i: "🛑" },
-  straight: { t: "רצה ישר, בלי כניסה", c: "", i: "➡" },
+  straight: { t: "רצה ישר, בלי כניסה", c: "", i: "🚫" },
   none: { t: "בלי היפוך בזמן", c: "", i: "–" },
 };
 const MKT_DIR = { up: ["עולה", "up"], down: ["יורד", "down"], flat: ["שטוח", ""], unknown: ["לא ידוע", ""] };
@@ -450,11 +450,11 @@ function mainView() {
   ${state.error && state.data ? `<div class="banner">${esc(state.error)}</div>` : ""}
   <section class="daybar">
     <div class="daypick">
-      <button class="icon-btn" data-act="older" ${idx >= state.days.length - 1 ? "disabled" : ""} aria-label="יום קודם"><span>›</span></button>
+      <button class="icon-btn" data-act="newer" ${idx <= 0 ? "disabled" : ""} aria-label="יום הבא" title="יום הבא"><span>›</span></button>
       <select data-act="day" aria-label="בחירת יום">
         ${state.days.map((x) => `<option value="${x.date}" ${x.date === state.current ? "selected" : ""}>${esc(fmtDay(x.date))}</option>`).join("")}
       </select>
-      <button class="icon-btn" data-act="newer" ${idx <= 0 ? "disabled" : ""} aria-label="יום הבא"><span>‹</span></button>
+      <button class="icon-btn" data-act="older" ${idx >= state.days.length - 1 ? "disabled" : ""} aria-label="יום קודם" title="יום קודם"><span>‹</span></button>
     </div>
     <div class="daymeta">
       רשימה מטרום-מסחר עד <span class="ltr num">${esc(d.cutoff)}</span>${d.tracking
@@ -567,7 +567,7 @@ function trackingBlock(r) {
     <div class="now">
       <span class="now-px ltr num">${fmtPrice(q.price)}</span>
       <span class="now-chg ${mv >= 0 ? "up" : "down"}"><span class="ltr num">${mv >= 0 ? "▲" : "▼"} ${fmtPct(mv)}</span> מהפתיחה</span>
-      <span class="muted small">מהסגירה <span class="ltr num">${fmtPct(q.change_from_prev_close_pct)}</span></span>
+      <span class="muted small now-sub">מהסגירה <span class="ltr num">${fmtPct(q.change_from_prev_close_pct)}</span></span>
     </div>
     ${sparkline(r, q)}
     <div class="chips">
