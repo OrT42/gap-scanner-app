@@ -1,7 +1,7 @@
 /* Gap Scanner PWA. Reads the daily scan JSON files from a private GitHub repo. */
 "use strict";
 
-const VERSION = "1.5.0";
+const VERSION = "1.5.1";
 const DEFAULT_REPO = "OrT42/Gap-Scanner";
 const LS = {
   token: "gs.token", repo: "gs.repo", days: "gs.days", day: (d) => `gs.day.${d}`,
@@ -499,7 +499,29 @@ function mainView() {
     ? `<section class="grid">${view.map(card).join("")}</section>`
     : `<div class="empty">${rows.length ? "אין מניות שמתאימות לסינון שבחרת." : "אף מניה לא עמדה בכל התנאים בבוקר הזה."}</div>`}
 
+  ${droppedBlock(d)}
+
   <p class="foot">כלי סינון בלבד ואינו ייעוץ השקעות · נתונים: Alpaca (SIP, בעיכוב של 15 דקות) · גרסה ${VERSION}</p>`;
+}
+
+// Gaps of 3%+ that the scan left out, and why: so a stock that vanishes between scans is explained.
+function droppedBlock(d) {
+  const xs = d?.dropped || [];
+  if (!xs.length) return "";
+  const g = d.config?.gap || {};
+  const why = (x) => ({
+    too_big: `גאפ מעל ${g.max_gap_pct ?? 30}% (קיצוני מדי)`,
+    volume: `נפח טרום-מסחר נמוך מהסף (${fmtVol(x.pm_volume)})`,
+    rvol: `נפח יחסי ${x.rvol != null ? x.rvol.toFixed(1) + "x" : "—"}, הסף ${g.min_relative_volume ?? 2}x`,
+    direction: "כיוון שלא נבחר בהגדרות",
+  }[x.reason] || x.reason);
+  return `<details class="dropped">
+    <summary>עוד ${xs.length} גאפים מעל ${g.min_gap_pct ?? 3}% שלא נכנסו לרשימה, ולמה</summary>
+    <div class="drows">${xs.map((x) => `<div class="drow">
+      <b>${esc(x.symbol)}</b>
+      <span class="ltr num ${x.gap_pct >= 0 ? "up" : "down"}">${fmtPct(x.gap_pct)}</span>
+      <span class="muted">${esc(why(x))}</span></div>`).join("")}</div>
+  </details>`;
 }
 
 function trackingStats(rows) {

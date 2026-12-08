@@ -240,3 +240,8 @@ code { background: var(--panel-2); padding: 1px 6px; border-radius: 6px; font-si
 .spark .entry-dot { fill: var(--gold); stroke: var(--panel); stroke-width: 1.5; }
 .scorebar .r.neg span:first-child, .scorebar .r.neg .muted { color: var(--down); }
 .scorebar .r.neg .bar i { background: var(--down); }
+
+.dropped { margin-top: 18px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; }
+.dropped summary { cursor: pointer; color: var(--muted); font-size: .9rem; min-height: 32px; display: flex; align-items: center; }
+.drows { display: grid; gap: 6px; margin-top: 8px; }
+.drow { display: grid; grid-template-columns: 4.5em 5.5em minmax(0, 1fr); gap: 10px; align-items: baseline; font-size: .9rem; }
