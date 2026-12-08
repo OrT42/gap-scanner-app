@@ -1,11 +1,12 @@
 /* Gap Scanner PWA. Reads the daily scan JSON files from a private GitHub repo. */
 "use strict";
 
-const VERSION = "1.5.2";
+const VERSION = "1.6.0";
 const DEFAULT_REPO = "OrT42/Gap-Scanner";
 const LS = {
   token: "gs.token", repo: "gs.repo", days: "gs.days", day: (d) => `gs.day.${d}`,
   filters: "gs.filters", watch: "gs.watch", lastSeen: "gs.lastSeen",
+  alpacaKey: "gs.alpacaKey", alpacaSecret: "gs.alpacaSecret", liveOff: "gs.liveOff", live: (d) => `gs.live.${d}`,
 };
 const TREND_HE = { up: "עולה", down: "יורדת", sideways: "דשדוש", unknown: "לא ידוע" };
 
@@ -22,6 +23,8 @@ const state = {
     readJSON(LS.filters, {})
   ),
   watch: new Set(readJSON(LS.watch, [])),
+  // Live mode (IEX in real time): the WebSocket feed and the tracking computed from it.
+  live: { feed: null, view: null, dirty: false, prev: null, mode: "", computedAt: 0, savedAt: 0 },
 };
 
 /* ---------------- helpers ---------------- */
@@ -62,12 +65,12 @@ function ago(iso) {
   const d = Math.round(h / 24);
   return d === 1 ? "אתמול" : `לפני ${d} ימים`;
 }
-function toast(msg) {
+function toast(msg, ms = 2800) {
   const t = $("#toast");
   t.textContent = msg;
   t.classList.add("show");
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => t.classList.remove("show"), 2800);
+  toast._t = setTimeout(() => t.classList.remove("show"), ms);
 }
 const settings = () => ({ token: localStorage.getItem(LS.token) || "", repo: localStorage.getItem(LS.repo) || DEFAULT_REPO });
 
@@ -86,7 +89,14 @@ function nyNow() {
 const OPEN_MIN = 9 * 60 + 30, CLOSE_MIN = 16 * 60;
 
 /* ---------------- tracking (the locked list during the session) ---------------- */
-const tq = (r) => state.data?.tracking?.quotes?.[r.symbol] || null;
+// The day's tracking: live (IEX, real time) while it runs for this day, else the scanner's (15 minutes late).
+function trk(d = state.data) {
+  const v = state.live.view;
+  if (v && d && v.date === d.date && Object.keys(v.quotes).length && d.tracking?.session !== "closed") return v;
+  return d?.tracking || null;
+}
+const isLive = () => !!trk()?.live;
+const tq = (r) => trk()?.quotes?.[r.symbol] || null;
 const withGap = (r, q) => (r.direction === "up" ? q.change_from_open_pct : -q.change_from_open_pct);
 const STATUS = {
   holding: { t: "ממשיכה בכיוון הגאפ", c: "good", i: "✅" },
@@ -150,11 +160,13 @@ function marketBar(d) {
   const m = d.market;
   if (!m || m.gap_pct == null) return "";
   const [t, c] = MKT_DIR[m.direction] || MKT_DIR.unknown;
-  const mq = d.tracking?.market;
+  const mq = trk(d)?.market;
+  const pre = !mq && livePre(m.symbol);
   const candle = mq ? { green: ["🟩", "נר ירוק"], red: ["🟥", "נר אדום"], flat: ["⬜", "נר שטוח"] }[mq.candle] : null;
   return `<section class="market">
     <span class="mk-sym ltr">${esc(m.symbol)}</span>
     <span>טרום-מסחר: <b class="${c}">${t}</b> <span class="ltr num ${c}">${fmtPct(m.gap_pct)}</span></span>
+    ${pre && m.prev_close ? `<span class="live-px">לייב <b class="ltr num">${fmtPrice(pre.price)}</b> <span class="ltr num ${pre.price >= m.prev_close ? "up" : "down"}">${fmtPct(((pre.price - m.prev_close) / m.prev_close) * 100)}</span></span>` : ""}
     ${mq ? `<span>מהפתיחה <span class="ltr num ${mq.change_from_open_pct >= 0 ? "up" : "down"}">${fmtPct(mq.change_from_open_pct)}</span></span>
       <span>${candle[0]} ${candle[1]} (5 דק׳, <span class="ltr num">${esc(mq.candle_time)}</span>)</span>
       ${mq.at_high ? `<span class="up">בשיא היום</span>` : ""}` : ""}
@@ -309,7 +321,9 @@ async function fetchDay(day) {
   const cached = readJSON(LS.day(day.date), null);
   if (cached && cached.sha === day.sha) return cached.data;
   const data = await gh(`contents/data/${day.date}.json`, true);
-  writeJSON(LS.day(day.date), { sha: day.sha, data });
+  // The 1-minute bars only matter for today's live mode: keep them out of the cache of past days.
+  const slim = day.date === nyNow().date || !data.tracking?.bars ? data : { ...data, tracking: { ...data.tracking, bars: undefined } };
+  writeJSON(LS.day(day.date), { sha: day.sha, data: slim });
   pruneCache();
   return data;
 }
@@ -364,6 +378,7 @@ async function load({ day = null, quiet = false } = {}) {
   }
   state.loading = false;
   render();
+  liveSync();
 }
 
 /* ---------------- scoring helpers (mirror scanner/gaps.py) ---------------- */
@@ -412,6 +427,7 @@ function render() {
   const app = $("#app");
   if (!settings().token) { app.innerHTML = setupView(); bindSetup(app); return; }
   app.innerHTML = topBar() + `<main>${mainView()}</main>`;
+  state.live.mode = `${!!trk()}|${isLive()}|${!!state.live.view?.hole}|${!!state.live.feed}`;
   bindMain(app);
 }
 
@@ -456,20 +472,20 @@ function mainView() {
       </select>
       <button class="icon-btn" data-act="older" ${idx >= state.days.length - 1 ? "disabled" : ""} aria-label="יום קודם" title="יום קודם"><span>‹</span></button>
     </div>
-    <div class="daymeta">
-      רשימה מטרום-מסחר עד <span class="ltr num">${esc(d.cutoff)}</span>${d.tracking
-        ? ` · ${d.tracking.session === "closed" ? "מחירי סגירה" : `מחירים נכון ל-<span class="ltr num">${esc(d.tracking.as_of)}</span>`}`
-        : ""} · שעון ניו יורק · עודכן ${esc(ago(d.tracking?.updated_at || d.generated_at))}
-    </div>
-    ${d.tracking?.session === "closed" ? `<span class="badge">🔒 המסחר נסגר</span>`
+    ${dayMeta(d)}
+    ${liveBadge()}
+    ${trk(d)?.session === "closed" ? `<span class="badge">🔒 המסחר נסגר</span>`
+      : isLive() ? ""
       : d.tracking ? `<span class="badge live">● מעקב במהלך המסחר</span>`
       : isLatest ? `<span class="badge live">● הסריקה האחרונה</span>` : ""}
     ${d.replay ? `<span class="badge warn">הרצה חוזרת על יום עבר</span>` : ""}
   </section>
 
+  ${liveHole()}
+
   ${marketBar(d)}
 
-  ${d.tracking ? trackingStats(rows) : `<section class="stats">
+  ${trk(d) ? trackingStats(rows) : `<section class="stats">
     <div class="stat"><div class="v num">${rows.length}</div><div class="l">עומדות בתנאים</div></div>
     <div class="stat"><div class="v num up">${ups}</div><div class="l">גאפ למעלה ▲</div></div>
     <div class="stat"><div class="v num down">${rows.length - ups}</div><div class="l">גאפ למטה ▼</div></div>
@@ -490,18 +506,32 @@ function mainView() {
     <span class="grow"></span>
     <input type="search" placeholder="חיפוש מניה" value="${esc(f.q)}" data-act="search" aria-label="חיפוש">
     <select data-act="sort" aria-label="מיון">
-      ${[["score", "מיון: ציון"], ...(d.tracking ? [["move", "מיון: מהפתיחה"]] : []), ["gap", "מיון: גודל גאפ"], ["rvol", "מיון: נפח יחסי"], ["vol", "מיון: נפח טרום"], ["sym", "מיון: א-ב"]]
+      ${[["score", "מיון: ציון"], ...(trk(d) ? [["move", "מיון: מהפתיחה"]] : []), ["gap", "מיון: גודל גאפ"], ["rvol", "מיון: נפח יחסי"], ["vol", "מיון: נפח טרום"], ["sym", "מיון: א-ב"]]
         .map(([v, l]) => `<option value="${v}" ${f.sort === v ? "selected" : ""}>${l}</option>`).join("")}
     </select>
   </section>
 
-  ${view.length
-    ? `<section class="grid">${view.map(card).join("")}</section>`
-    : `<div class="empty">${rows.length ? "אין מניות שמתאימות לסינון שבחרת." : "אף מניה לא עמדה בכל התנאים בבוקר הזה."}</div>`}
+  ${gridHtml(rows, view)}
 
   ${droppedBlock(d)}
 
-  <p class="foot">כלי סינון בלבד ואינו ייעוץ השקעות · נתונים: Alpaca (SIP, בעיכוב של 15 דקות) · גרסה ${VERSION}</p>`;
+  <p class="foot">כלי סינון בלבד ואינו ייעוץ השקעות · נתונים: Alpaca (SIP, בעיכוב של 15 דקות${state.live.feed ? "; לייב: IEX בזמן אמת" : ""}) · גרסה ${VERSION}</p>`;
+}
+
+function gridHtml(rows, view) {
+  return view.length
+    ? `<section class="grid">${view.map(card).join("")}</section>`
+    : `<div class="empty">${rows.length ? "אין מניות שמתאימות לסינון שבחרת." : "אף מניה לא עמדה בכל התנאים בבוקר הזה."}</div>`;
+}
+
+function dayMeta(d) {
+  const t = trk(d);
+  const asOf = t?.live ? "מחירים בזמן אמת" : t
+    ? (t.session === "closed" ? "מחירי סגירה" : `מחירים נכון ל-<span class="ltr num">${esc(t.as_of)}</span>`) : "";
+  return `<div class="daymeta">
+      רשימה מטרום-מסחר עד <span class="ltr num">${esc(d.cutoff)}</span>${asOf ? ` · ${asOf}` : ""} · שעון ניו יורק${
+      t?.live ? "" : ` · עודכן ${esc(ago(d.tracking?.updated_at || d.generated_at))}`}
+    </div>`;
 }
 
 // Gaps of 3%+ that the scan left out, and why: so a stock that vanishes between scans is explained.
@@ -560,7 +590,7 @@ function gapBar(r) {
 
 function trackingBlock(r) {
   const q = tq(r);
-  if (!q) return `<div class="chips"><span class="chip">⏳ ממתין לנתוני המסחר (עיכוב של 15 דק׳)</span></div>`;
+  if (!q) return `<div class="chips"><span class="chip">⏳ ${isLive() ? "ממתין לעסקה ראשונה ב-IEX" : "ממתין לנתוני המסחר (עיכוב של 15 דק׳)"}</span></div>`;
   const st = STATUS[q.status];
   const mv = q.change_from_open_pct;
   return `
@@ -599,9 +629,10 @@ function card(r) {
     <div class="mid">
       <span class="gap-pill ${r.direction} ltr num">${r.direction === "up" ? "▲" : "▼"} ${fmtPct(r.gap_pct)}</span>
       <span class="px">טרום <b class="ltr num">${fmtPrice(r.price)}</b> · סגירה <span class="ltr num">${fmtPrice(r.prev_close)}</span></span>
+      ${trk() ? "" : preChip(r)}
     </div>
     ${ruleChips(r) ? `<div class="chips rules">${ruleChips(r)}</div>` : ""}
-    ${state.data?.tracking ? trackingBlock(r) : `
+    ${trk() ? trackingBlock(r) : `
     ${gapBar(r)}
     <div class="chips">
       <span class="chip">נפח יחסי <b class="ltr num">${r.rvol ? r.rvol.toFixed(1) + "x" : "—"}</b></span>
@@ -611,6 +642,43 @@ function card(r) {
     </div>
     ${headline ? `<div class="headline">📰 <span dir="auto">${esc(headline)}</span></div>` : ""}`}
   </article>`;
+}
+
+// The live part of the detail sheet: refreshed in place while live mode runs, so the chart is left alone.
+function detailTrack(r) {
+  const q = tq(r);
+  if (!q) return "";
+  const cfg = state.data.config;
+  const closed = trk()?.session === "closed";
+  return `<div>
+        <h3>מהלך היום · ${closed ? "נסגר" : `נכון ל-<span class="ltr num">${esc(q.last_time)}</span>`}
+          · <span class="${STATUS[q.status].c === "good" ? "up" : "down"}">${STATUS[q.status].i} ${STATUS[q.status].t}</span></h3>
+        <div class="spark-big">${sparkline(r, q, 150)}</div>
+      </div>
+      <div class="kv">
+        <div><div class="l">${closed ? "מחיר סגירה" : "מחיר עכשיו"}</div><div class="v ltr num">${fmtPrice(q.price)}</div></div>
+        <div><div class="l">שינוי מהפתיחה</div><div class="v ltr num ${q.change_from_open_pct >= 0 ? "up" : "down"}">${fmtPct(q.change_from_open_pct)}</div></div>
+        <div><div class="l">שינוי מהסגירה הקודמת</div><div class="v ltr num ${q.change_from_prev_close_pct >= 0 ? "up" : "down"}">${fmtPct(q.change_from_prev_close_pct)}</div></div>
+        <div><div class="l">פתיחה</div><div class="v ltr num">${fmtPrice(q.open)}</div></div>
+        <div><div class="l">גאפ בפתיחה</div><div class="v ltr num">${fmtPct(q.open_gap_pct)}</div></div>
+        <div><div class="l">סגירת הגאפ</div><div class="v ltr num">${Math.min(Math.round(q.gap_fill_pct), 100)}%</div></div>
+      </div>
+      ${q.setup ? `<div>
+        <h3>כניסת Gap & Go (לפי ברק)</h3>
+        <div class="kv">
+          <div><div class="l">מצב</div><div class="v ${SETUP[q.setup.state]?.c === "good" ? "up" : SETUP[q.setup.state]?.c === "bad" ? "down" : ""}">${SETUP[q.setup.state]?.i || ""} ${SETUP[q.setup.state]?.t || "—"}</div></div>
+          ${q.setup.entry != null ? `
+          <div><div class="l">שעה ומחיר כניסה</div><div class="v ltr num">${esc(q.setup.time)} @ ${fmtPrice(q.setup.entry)}</div></div>
+          <div><div class="l">סטופ (${r.direction === "up" ? "מתחת לנמוך" : "מעל הגבוה"})</div><div class="v ltr num">${fmtPrice(q.setup.stop)}</div></div>
+          ${q.setup.target != null ? `<div><div class="l">יעד 1 (1:1, מימוש ${cfg?.tracking?.partial_pct ?? 75}%)</div><div class="v ltr num ${q.setup.state === "target" ? "up" : ""}">${fmtPrice(q.setup.target)}${q.setup.target_at ? ` ✓ ${esc(q.setup.target_at)}` : ""}</div></div>` : ""}
+          ${q.setup.state === "stopped" ? `<div><div class="l">יציאה בסטופ</div><div class="v ltr num down">${esc(q.setup.stopped_at)} @ ${fmtPrice(q.setup.exit ?? q.setup.stop)}</div></div>` : ""}
+          ${q.setup.spike_at && q.setup.state !== "stopped" ? `<div><div class="l">ספייק לסטופ (ניעור)</div><div class="v ltr num">⚡ ${esc(q.setup.spike_at)}</div></div>` : ""}
+          ${q.setup.rest_out_at ? `<div><div class="l">היתרה חזרה לכניסה</div><div class="v ltr num">${esc(q.setup.rest_out_at)}</div></div>` : ""}
+          <div><div class="l">${q.setup.state === "target" ? "תוצאה (מימוש + יתרה)" : "מאז הכניסה"}</div><div class="v ltr num ${q.setup.result_pct >= 0 ? "up" : "down"}">${fmtPct(q.setup.result_pct)}</div></div>
+          ${q.setup.market && SPY_CANDLE[q.setup.market.candle] ? `<div><div class="l">נר SPY בכניסה (5 דק׳, <span class="ltr">${esc(q.setup.market.candle_time)}</span>)</div><div class="v ${q.setup.market.aligned === true ? "up" : q.setup.market.aligned === false ? "down" : ""}">${SPY_CANDLE[q.setup.market.candle].join(" ")}${q.setup.market.aligned === false ? " · נגד העסקה" : q.setup.market.aligned ? " · תומך" : ""}</div></div>` : ""}` : ""}
+        </div>
+        <p class="muted small">זיהוי אוטומטי בנרות של דקה, ב-30 הדקות הראשונות ולא לפני 09:35: קודם נר נגד הגאפ, ואז הנר הראשון בכיוון הגאפ ששובר את הנר הקודם. יעד ראשון 1:1 עם מימוש 75%, והיתרה עם סטופ בנקודת הכניסה. סטופ נספר רק כשנר נסגר מעברו: ספייק שחזר הוא ניעור. ברק לא נכנס כשהמניה רצה ישר מהפתיחה, וגם לא בלונג כש-SPY בנר אדום (או בשורט כשהוא ירוק). ${isLive() ? "בלייב: נתוני IEX בזמן אמת (נפח חלקי), לא איתות למסחר." : "זו המחשה בדיעבד (עיכוב 15 דק׳), לא איתות למסחר."}</p>
+      </div>` : ""}`;
 }
 
 /* ---------------- detail sheet ---------------- */
@@ -625,7 +693,7 @@ function openDetail(sym) {
   const levels = [
     { n: "גבוה טרום-מסחר", v: r.pm_high },
     q ? { n: "מחיר טרום-מסחר", v: r.price } : null,
-    { n: q ? (state.data.tracking.session === "closed" ? "מחיר סגירה" : "מחיר עכשיו") : "מחיר טרום-מסחר", v: cur, cur: true },
+    { n: q ? (trk()?.session === "closed" ? "מחיר סגירה" : "מחיר עכשיו") : "מחיר טרום-מסחר", v: cur, cur: true },
     { n: "פתיחה", v: q?.open },
     { n: "גבוה יומי", v: q?.high },
     { n: "נמוך יומי", v: q?.low },
@@ -657,35 +725,7 @@ function openDetail(sym) {
     <div class="body">
       <div class="chart"><iframe src="${tv}" title="גרף ${esc(r.symbol)}" loading="lazy" allowfullscreen></iframe></div>
 
-      ${q ? `<div>
-        <h3>מהלך היום · ${state.data.tracking.session === "closed" ? "נסגר" : `נכון ל-<span class="ltr num">${esc(q.last_time)}</span>`}
-          · <span class="${STATUS[q.status].c === "good" ? "up" : "down"}">${STATUS[q.status].i} ${STATUS[q.status].t}</span></h3>
-        <div class="spark-big">${sparkline(r, q, 150)}</div>
-      </div>
-      <div class="kv">
-        <div><div class="l">${state.data.tracking.session === "closed" ? "מחיר סגירה" : "מחיר עכשיו"}</div><div class="v ltr num">${fmtPrice(q.price)}</div></div>
-        <div><div class="l">שינוי מהפתיחה</div><div class="v ltr num ${q.change_from_open_pct >= 0 ? "up" : "down"}">${fmtPct(q.change_from_open_pct)}</div></div>
-        <div><div class="l">שינוי מהסגירה הקודמת</div><div class="v ltr num ${q.change_from_prev_close_pct >= 0 ? "up" : "down"}">${fmtPct(q.change_from_prev_close_pct)}</div></div>
-        <div><div class="l">פתיחה</div><div class="v ltr num">${fmtPrice(q.open)}</div></div>
-        <div><div class="l">גאפ בפתיחה</div><div class="v ltr num">${fmtPct(q.open_gap_pct)}</div></div>
-        <div><div class="l">סגירת הגאפ</div><div class="v ltr num">${Math.min(Math.round(q.gap_fill_pct), 100)}%</div></div>
-      </div>
-      ${q.setup ? `<div>
-        <h3>כניסת Gap & Go (לפי ברק)</h3>
-        <div class="kv">
-          <div><div class="l">מצב</div><div class="v ${SETUP[q.setup.state]?.c === "good" ? "up" : SETUP[q.setup.state]?.c === "bad" ? "down" : ""}">${SETUP[q.setup.state]?.i || ""} ${SETUP[q.setup.state]?.t || "—"}</div></div>
-          ${q.setup.entry != null ? `
-          <div><div class="l">שעה ומחיר כניסה</div><div class="v ltr num">${esc(q.setup.time)} @ ${fmtPrice(q.setup.entry)}</div></div>
-          <div><div class="l">סטופ (${r.direction === "up" ? "מתחת לנמוך" : "מעל הגבוה"})</div><div class="v ltr num">${fmtPrice(q.setup.stop)}</div></div>
-          ${q.setup.target != null ? `<div><div class="l">יעד 1 (1:1, מימוש ${cfg?.tracking?.partial_pct ?? 75}%)</div><div class="v ltr num ${q.setup.state === "target" ? "up" : ""}">${fmtPrice(q.setup.target)}${q.setup.target_at ? ` ✓ ${esc(q.setup.target_at)}` : ""}</div></div>` : ""}
-          ${q.setup.state === "stopped" ? `<div><div class="l">יציאה בסטופ</div><div class="v ltr num down">${esc(q.setup.stopped_at)} @ ${fmtPrice(q.setup.exit ?? q.setup.stop)}</div></div>` : ""}
-          ${q.setup.spike_at && q.setup.state !== "stopped" ? `<div><div class="l">ספייק לסטופ (ניעור)</div><div class="v ltr num">⚡ ${esc(q.setup.spike_at)}</div></div>` : ""}
-          ${q.setup.rest_out_at ? `<div><div class="l">היתרה חזרה לכניסה</div><div class="v ltr num">${esc(q.setup.rest_out_at)}</div></div>` : ""}
-          <div><div class="l">${q.setup.state === "target" ? "תוצאה (מימוש + יתרה)" : "מאז הכניסה"}</div><div class="v ltr num ${q.setup.result_pct >= 0 ? "up" : "down"}">${fmtPct(q.setup.result_pct)}</div></div>
-          ${q.setup.market && SPY_CANDLE[q.setup.market.candle] ? `<div><div class="l">נר SPY בכניסה (5 דק׳, <span class="ltr">${esc(q.setup.market.candle_time)}</span>)</div><div class="v ${q.setup.market.aligned === true ? "up" : q.setup.market.aligned === false ? "down" : ""}">${SPY_CANDLE[q.setup.market.candle].join(" ")}${q.setup.market.aligned === false ? " · נגד העסקה" : q.setup.market.aligned ? " · תומך" : ""}</div></div>` : ""}` : ""}
-        </div>
-        <p class="muted small">זיהוי אוטומטי בנרות של דקה, ב-30 הדקות הראשונות ולא לפני 09:35: קודם נר נגד הגאפ, ואז הנר הראשון בכיוון הגאפ ששובר את הנר הקודם. יעד ראשון 1:1 עם מימוש 75%, והיתרה עם סטופ בנקודת הכניסה. סטופ נספר רק כשנר נסגר מעברו: ספייק שחזר הוא ניעור. ברק לא נכנס כשהמניה רצה ישר מהפתיחה, וגם לא בלונג כש-SPY בנר אדום (או בשורט כשהוא ירוק). זו המחשה בדיעבד (עיכוב 15 דק׳), לא איתות למסחר.</p>
-      </div>` : ""}` : ""}
+      <div data-live-detail="${esc(r.symbol)}">${detailTrack(r)}</div>
       <h3 style="margin-bottom:-8px">נתוני הסריקה (טרום-מסחר)</h3>
       <div class="kv">
         <div><div class="l">מחיר טרום (${esc(r.pm_last_time || "")})</div><div class="v ltr num">${fmtPrice(r.price)}</div></div>
@@ -840,12 +880,81 @@ function bindSetup(root) {
   root.onclick = (e) => { if (e.target.closest("[data-act=save]")) saveSettings(root, true); };
 }
 
+const LIVE_STATUS_HE = {
+  live: "מחובר ✓ מחירים בזמן אמת.",
+  connecting: "מתחבר…",
+  error: "החיבור נפל, מנסה שוב אוטומטית.",
+  limit: "Alpaca מאפשרים חיבור לייב אחד בכל פעם, והוא פתוח כבר במכשיר או בלשונית אחרת. מנסה שוב כל 30 שניות.",
+  badkey: "Alpaca דחו את המפתח. צריך להדביק אותו מחדש.",
+};
+function liveForm() {
+  const { key, secret } = liveCreds();
+  const off = localStorage.getItem(LS.liveOff) === "1";
+  const f = state.live.feed;
+  const status = !key ? "" : off ? "הלייב כבוי." : f && LIVE_STATUS_HE[f.status]
+    || "המפתח שמור. הלייב מתחבר לבד בימי מסחר מ-04:00 עד 16:00 ניו יורק (מ-11:00 עד 23:00 שעון ישראל), כשהסריקה של היום פתוחה.";
+  return `
+  <b>לייב בזמן אמת (Alpaca, בורסת IEX)</b>
+  <p class="muted small" style="margin:6px 0 0">מחירים בזמן אמת, בחינם, ישירות מ-Alpaca לטאבלט. הכניסה, היעד והסטופ מחושבים כאן בכל שנייה, ויש התראה בצליל וברטט על כניסה חדשה.
+    IEX היא בורסה אחת: המחיר כמעט זהה לשוק, אבל הנפח חלקי.</p>
+  <div class="field">
+    <label for="f-akey">API Key ID</label>
+    <input id="f-akey" type="password" autocomplete="off" spellcheck="false" placeholder="PK…" value="${esc(key)}">
+  </div>
+  <div class="field">
+    <label for="f-asec">Secret Key</label>
+    <input id="f-asec" type="password" autocomplete="off" spellcheck="false" value="${esc(secret)}">
+    <small>נשמר רק במכשיר הזה. לא מדביקים אותו בשום מקום אחר, גם לא בצ'אט.</small>
+  </div>
+  <label class="check"><input type="checkbox" id="f-live" ${off ? "" : "checked"}> לייב פעיל</label>
+  <div class="row">
+    <button class="btn primary" data-act="live-save">שמירה ובדיקה</button>
+    ${key ? `<button class="btn danger" data-act="live-del">מחיקת המפתח</button>` : ""}
+  </div>
+  <p class="muted" data-live-out style="min-height:1.4em">${esc(status)}</p>
+  <details class="help">
+    <summary>איפה מוצאים את המפתח</summary>
+    <ol>
+      <li>אותו מפתח של הסורק עובד גם כאן (ב-GitHub הוא שמור כ-<code>ALPACA_KEY_ID</code> ו-<code>ALPACA_SECRET_KEY</code>, אבל GitHub לא מציג אותו שוב). אם שמרת אותו בצד, מדביקים אותו כאן.</li>
+      <li>אם לא: נכנסים ל-<a href="https://app.alpaca.markets" target="_blank" rel="noopener">app.alpaca.markets</a>, בוחרים בחשבון <b>Paper</b>, ובכרטיס <b>API Keys</b> בדף הבית יוצרים מפתח.</li>
+      <li>⚠ מפתח חדש יכול לבטל את הקודם. אם זה קורה, מעדכנים גם את שני ה-Secrets ב-GitHub (<span dir="ltr">Gap-Scanner → Settings → Secrets and variables → Actions</span>), אחרת הסורק יפסיק לעבוד.</li>
+      <li>רק מפתח של <b>Paper</b> (מתחיל ב-<code>PK</code>). מפתח של חשבון כסף אמיתי (<code>AK</code>) לא נשמר כאן.</li>
+    </ol>
+  </details>`;
+}
+
+async function saveLiveKey(root) {
+  const key = $("#f-akey", root).value.trim(), secret = $("#f-asec", root).value.trim();
+  const on = $("#f-live", root).checked;
+  const out = $("[data-live-out]", root);
+  if (/^AK/i.test(key)) { out.textContent = "זה מפתח של חשבון כסף אמיתי. כאן מדביקים רק מפתח של Paper (מתחיל ב-PK)."; return; }
+  if (!key || !secret) { out.textContent = "צריך גם API Key ID וגם Secret Key."; return; }
+  localStorage.setItem(LS.liveOff, on ? "0" : "1");
+  const old = liveCreds();
+  if (!on) { if (old.key) liveSync(); render(); out.textContent = "הלייב כבוי."; return; }
+  out.textContent = "בודק את המפתח מול Alpaca…";
+  // The free plan allows one live connection: close ours before the check.
+  if (state.live.feed) { saveLive(); state.live.feed.stop(); state.live.feed = null; await new Promise((r) => setTimeout(r, 1500)); }
+  const res = await Live.testKey(key, secret);
+  if (res === "badkey") { out.textContent = "Alpaca דחו את המפתח. בדוק שהעתקת את שניהם במלואם, בלי רווחים."; liveSync(); return; }
+  localStorage.setItem(LS.alpacaKey, key);
+  localStorage.setItem(LS.alpacaSecret, secret);
+  out.textContent = {
+    ok: "המפתח תקין ✓ הלייב יתחבר לבד בימי מסחר מ-04:00 עד 16:00 ניו יורק, כשהסריקה של היום פתוחה.",
+    limit: "המפתח נשמר, אבל יש כבר חיבור לייב פתוח (במכשיר אחר?). ננסה שוב אוטומטית.",
+    network: "המפתח נשמר, אבל לא הצלחתי להתחבר כרגע. ננסה שוב אוטומטית.",
+  }[res];
+  liveSync();
+  render();
+}
+
 function openSettings() {
   openSheet(`
     <header><div class="title"><div class="sym">הגדרות</div></div>
       <button class="icon-btn" data-act="close" aria-label="סגירה"><span>✕</span></button></header>
     <div class="body">
       <div class="panel" style="margin:0">${settingsForm(false)}</div>
+      <div class="panel" style="margin:0" data-live-form>${liveForm()}</div>
       <div class="panel" style="margin:0"><b>איך יוצרים טוקן חדש</b>${tokenHelp()}</div>
       <div class="panel" style="margin:0">
         <b>התקנה במסך הבית</b>
@@ -858,10 +967,221 @@ function openSettings() {
   root.onclick = (e) => {
     if (e.target.closest("[data-act=save]")) return saveSettings(root, false);
     if (e.target.closest("[data-act=showtoken]")) { const i = $("#f-token", root); i.type = i.type === "password" ? "text" : "password"; return; }
+    if (e.target.closest("[data-act=live-save]")) return saveLiveKey(root);
+    if (e.target.closest("[data-act=live-del]")) {
+      for (const k of [LS.alpacaKey, LS.alpacaSecret, LS.liveOff]) localStorage.removeItem(k);
+      liveSync(); render(); toast("מפתח הלייב נמחק מהמכשיר"); closeSheet(); return;
+    }
     if (e.target.closest("[data-act=clear]")) { clearCache(); toast("הנתונים השמורים נוקו"); closeSheet(); load(); return; }
     prev(e);
   };
 }
+
+/* ---------------- live mode (Alpaca IEX WebSocket, see live.js) ---------------- */
+const liveCreds = () => ({ key: localStorage.getItem(LS.alpacaKey) || "", secret: localStorage.getItem(LS.alpacaSecret) || "" });
+const liveOn = () => { const c = liveCreds(); return !!(c.key && c.secret) && localStorage.getItem(LS.liveOff) !== "1"; };
+
+// Latest live price of a symbol today (premarket included), or null.
+function livePre(sym) {
+  const v = state.live.view;
+  return v && v.date === state.data?.date ? v.pre[sym] || null : null;
+}
+
+function preChip(r) {
+  const p = livePre(r.symbol);
+  if (!p) return "";
+  const g = ((p.price - r.prev_close) / r.prev_close) * 100;
+  const min = state.data?.config?.gap?.min_gap_pct ?? 3;
+  const weak = (r.direction === "up" ? g : -g) < min;
+  return `<span class="live-px" title="מחיר לייב (IEX) ב-${esc(p.time)}">לייב <b class="ltr num">${fmtPrice(p.price)}</b>
+    <span class="ltr num ${g >= 0 ? "up" : "down"}">${fmtPct(g)}</span>${weak ? ` <span class="down">⚠ מתחת ל-<span class="ltr num">${min}%</span></span>` : ""}</span>`;
+}
+
+const LIVE_ST = {
+  live: ["live", "● לייב"],
+  connecting: ["", "◌ מתחבר ללייב…"],
+  error: ["warn", "⚠ הלייב מנותק, מנסה שוב"],
+  limit: ["warn", "⚠ הלייב פתוח במכשיר אחר"],
+  badkey: ["warn", "⚠ מפתח לייב לא תקין"],
+};
+function liveBadge() {
+  const f = state.live.feed;
+  const st = f && LIVE_ST[f.status];
+  if (!st) return `<span class="livebadge" hidden></span>`;
+  const at = f.status === "live" && f.lastAt
+    ? ` <span class="ltr num">${new Date(f.lastAt).toLocaleTimeString("en-GB", { timeZone: "America/New_York" })}</span>` : "";
+  return `<button class="badge livebadge ${st[0]}" data-act="settings" title="לייב: IEX בזמן אמת דרך Alpaca">${st[1]}${at}</button>`;
+}
+
+function liveHole() {
+  const h = isLive() && state.live.view?.hole;
+  if (!h) return `<div class="livehole" hidden></div>`;
+  return `<div class="banner livehole">חסרים נתוני לייב בין <span class="ltr num">${h.from}</span> ל-<span class="ltr num">${h.to}</span> (האפליקציה הייתה סגורה).
+    הכפתור <b>↻ עדכן מחירים</b> ממלא אותם מהנתונים המעוכבים, עד לפני 15 דק׳.</div>`;
+}
+
+// Today's tracking from the scanner's delayed minutes plus the live ones, with the same logic as the scanner.
+function computeLive() {
+  const L = state.live, d = state.data, f = L.feed, ny = nyNow();
+  L.computedAt = Date.now();
+  L.dirty = false;
+  if (!d || !f || f.date !== d.date || d.date !== ny.date) { L.view = null; return; }
+  const now = Math.min(ny.min, Live.CLOSE);
+  const open = ny.min >= Live.OPEN;
+  const base = d.tracking?.bars || {};
+  const tcfg = d.config?.tracking || {};
+  const spy = d.market?.symbol || "SPY";
+  const quotes = {}, pre = {};
+  const series = (sym) => {
+    const { done, cur } = f.view(sym, now);
+    const bars = Live.merge(base[sym], done);
+    const last = cur || bars[bars.length - 1];
+    if (last) pre[sym] = { price: last.c, time: Live.hhmm(last.m) };
+    return { bars, cur };
+  };
+  const rows = (d.rows || []).filter((r) => symOk(r.symbol));
+  for (const r of rows) {
+    const { bars, cur } = series(r.symbol);
+    const q = open && Live.trackQuote(bars, r, now, tcfg, cur);
+    if (q) quotes[r.symbol] = q;
+    else if (d.tracking?.quotes?.[r.symbol]) quotes[r.symbol] = d.tracking.quotes[r.symbol];
+  }
+  const s = series(spy);
+  let market = null, hole = null;
+  if (open) {
+    market = Live.marketQuote(s.bars, now, d.market?.prev_close, s.cur) || d.tracking?.market || null;
+    const sess = s.bars.filter((b) => b.m >= Live.OPEN && b.m < now);
+    for (const r of rows) {
+      const su = quotes[r.symbol]?.setup;
+      if (su?.time && su === quotes[r.symbol].setup && !su.market) su.market = Live.marketAt(sess, su.time, r.direction === "up");
+    }
+    // SPY trades every minute: a run of missing SPY minutes means the app was closed then.
+    const have = new Set(sess.map((b) => b.m));
+    for (let m = Live.OPEN; m < now - 1; m++) {
+      if (have.has(m)) continue;
+      let e = m; while (e + 1 < now && !have.has(e + 1)) e++;
+      if (e - m >= 2) { hole = { from: Live.hhmm(m), to: Live.hhmm(e + 1) }; break; }
+      m = e;
+    }
+  }
+  L.view = { date: d.date, live: true, as_of: Live.hhmm(now), session: ny.min >= Live.CLOSE ? "closed" : "open",
+    updated_at: f.lastAt ? new Date(f.lastAt).toISOString() : null, market, quotes, pre, hole };
+  liveAlerts(L.view, ny);
+}
+
+// A new entry, target or stop since the last check: a toast, a beep and a vibration.
+function liveAlerts(view, ny) {
+  const L = state.live, next = {};
+  for (const [sym, q] of Object.entries(view.quotes)) next[sym] = q.setup?.state || "";
+  const prev = L.prev;
+  L.prev = next;
+  if (!prev) return;
+  const partial = state.data.config?.tracking?.partial_pct ?? 75;
+  for (const r of state.data.rows || []) {
+    const su = view.quotes[r.symbol]?.setup;
+    if (!su || prev[r.symbol] === su.state) continue;
+    const at = { signal: su.time, target: su.target_at, stopped: su.stopped_at }[su.state];
+    if (!at || ny.min - Live.toMin(at) > 3) continue;   // only what just happened, not history filled in late
+    const side = r.direction === "up" ? "לונג" : "שורט";
+    const msg = {
+      signal: `🎯 ${r.symbol}: נקודת כניסה ל${side} ${su.time} @ ${fmtPrice(su.entry)} · סטופ ${fmtPrice(su.stop)}${su.market?.aligned === false ? " · ⚠ SPY נגד" : ""}`,
+      target: `🏁 ${r.symbol}: הגיעה ליעד 1:1 (${fmtPrice(su.target)}) · לממש ${partial}% ולהזיז סטופ לכניסה`,
+      stopped: `🛑 ${r.symbol}: נר נסגר מעבר לסטופ ${fmtPrice(su.stop)}`,
+    }[su.state];
+    toast(msg, 9000);
+    beep(su.state);
+    try { navigator.vibrate?.(su.state === "stopped" ? [400] : [200, 100, 200]); } catch {}
+  }
+}
+
+// Sound needs a tap first (browser rule): the first tap anywhere unlocks it.
+let audioCtx = null;
+document.addEventListener("pointerdown", () => {
+  try { audioCtx ||= new (window.AudioContext || window.webkitAudioContext)(); if (audioCtx.state === "suspended") audioCtx.resume(); } catch {}
+}, { passive: true });
+function beep(kind) {
+  if (!audioCtx) return;
+  const tones = kind === "stopped" ? [330] : kind === "target" ? [660, 990] : [880, 880];
+  tones.forEach((hz, i) => {
+    const t = audioCtx.currentTime + i * 0.22, o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = hz;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.25, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.18);
+    o.connect(g).connect(audioCtx.destination);
+    o.start(t); o.stop(t + 0.2);
+  });
+}
+
+function saveLive() {
+  const f = state.live.feed;
+  if (!f?.date) return;
+  writeJSON(LS.live(f.date), f.dump());
+  state.live.savedAt = Date.now();
+  for (let i = localStorage.length - 1; i >= 0; i--) {
+    const k = localStorage.key(i);
+    if (k && k.startsWith("gs.live.") && k !== LS.live(f.date)) localStorage.removeItem(k);
+  }
+}
+
+// Connect while today's list is on screen, from 04:00 to 16:05 New York time; disconnect otherwise.
+function liveSync() {
+  const L = state.live, d = state.data, ny = nyNow();
+  const today = d && d.date === ny.date;
+  const { key, secret } = liveCreds();
+  if (!liveOn() || !today) {
+    if (L.feed) { saveLive(); L.feed.stop(); if (!liveOn()) { L.feed = null; L.view = null; } }
+    L.dirty = true;
+    return;
+  }
+  if (L.feed && (L.feed.key !== key || L.feed.secret !== secret)) { L.feed.stop(); L.feed = null; }
+  if (!L.feed) L.feed = new Live.Feed({ key, secret, onData: () => { L.dirty = true; }, onStatus: () => { L.dirty = true; } });
+  if (L.feed.date !== d.date) { L.prev = null; L.feed.load(d.date, readJSON(LS.live(d.date), null)); }
+  const hours = !ny.weekend && ny.min >= Live.PRE && ny.min < Live.CLOSE + 5 && document.visibilityState === "visible";
+  if (!hours || L.feed.status === "badkey") {
+    if (L.feed.status !== "badkey" && L.feed.status !== "off") { saveLive(); L.feed.stop(); }
+    L.dirty = true;
+    return;
+  }
+  const spy = d.market?.symbol || "SPY";
+  const syms = [...new Set([...(d.rows || []).map((r) => r.symbol).filter(symOk), spy])].slice(0, 30);
+  L.feed.start(syms);
+  L.dirty = true;
+}
+
+// Refresh the parts that move, in place; a full render only when the layout changes.
+function paintLive() {
+  const app = $("#app");
+  if (!state.data || !$("main", app)) return;
+  const d = state.data;
+  const mode = `${!!trk(d)}|${isLive()}|${!!state.live.view?.hole}|${!!state.live.feed}`;
+  if (mode !== state.live.mode) { state.live.mode = mode; return render(); }
+  const swap = (sel, html) => { const el = $(sel, app); if (el) el.outerHTML = html; };
+  swap(".livebadge", liveBadge());
+  swap(".daymeta", dayMeta(d));
+  swap(".livehole", liveHole());
+  const mb = marketBar(d);
+  if (mb) swap(".market", mb);
+  if (trk(d)) swap(".stats", trackingStats(d.rows || []));
+  const grid = $(".grid, .empty", app);
+  if (grid && !grid.contains(document.activeElement)) grid.outerHTML = gridHtml(d.rows || [], filteredRows());
+  const det = $("[data-live-detail]");
+  if (det) {
+    const r = d.rows?.find((x) => x.symbol === det.dataset.liveDetail);
+    if (r) det.innerHTML = detailTrack(r);
+  }
+}
+
+setInterval(() => {
+  const L = state.live;
+  if (!L.feed) return;
+  // Recompute on new data, and at least every 5 seconds (a minute closes even without a trade).
+  if (!L.dirty && Date.now() - L.computedAt < 5000) return;
+  computeLive();
+  paintLive();
+  if (Date.now() - L.savedAt > 20000) saveLive();
+}, 1000);
+setInterval(liveSync, 30000);
 
 /* ---------------- main bindings ---------------- */
 function setFilter(patch) {
@@ -907,9 +1227,7 @@ function bindMain(root) {
       writeJSON(LS.filters, state.filters);
       const grid = $(".grid, .empty", root);
       const view = filteredRows();
-      const html = view.length ? `<section class="grid">${view.map(card).join("")}</section>`
-                               : `<div class="empty">אין מניות שמתאימות לסינון שבחרת.</div>`;
-      if (grid) grid.outerHTML = html;
+      if (grid) grid.outerHTML = gridHtml(state.data?.rows || [], view);
     };
   }
 }
@@ -917,6 +1235,7 @@ function bindMain(root) {
 /* ---------------- start ---------------- */
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && settings().token && !state.loading) load({ quiet: true });
+  else liveSync();
 });
 setInterval(() => {
   const ny = nyNow();

@@ -250,3 +250,19 @@ code { background: var(--panel-2); padding: 1px 6px; border-radius: 6px; font-si
 .dropped[open] summary::before { transform: rotate(-90deg); }
 .drows { display: grid; gap: 6px; margin-top: 8px; }
 .drow { display: grid; grid-template-columns: 4.5em 5.5em minmax(0, 1fr); gap: 10px; align-items: baseline; font-size: .9rem; }
+
+/* ---------- live mode ---------- */
+.live-px {
+  display: inline-flex; align-items: baseline; gap: 6px; padding: 1px 9px; border-radius: 999px; font-size: .86rem;
+  color: var(--muted); border: 1px solid color-mix(in srgb, var(--up) 35%, transparent);
+}
+.live-px b { color: var(--ink); font-weight: 700; }
+button.badge { font: inherit; font-size: .78rem; cursor: pointer; }
+.badge.livebadge.live { animation: livepulse 2s ease-in-out infinite; }
+@keyframes livepulse { 50% { border-color: color-mix(in srgb, var(--up) 85%, transparent); } }
+@media (prefers-reduced-motion: reduce) { .badge.livebadge.live { animation: none; } }
+.check { display: flex; align-items: center; gap: 8px; margin: 4px 0 12px; font-weight: 600; font-size: .9rem; }
+.check input { width: 18px; height: 18px; accent-color: var(--accent); }
+.help summary { cursor: pointer; color: var(--accent); font-weight: 600; margin-top: 4px; }
+.help ol { padding-inline-start: 20px; }
+.help li { margin: 6px 0; }
