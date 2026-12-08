@@ -1,7 +1,7 @@
 /* Gap Scanner PWA. Reads the daily scan JSON files from a private GitHub repo. */
 "use strict";
 
-const VERSION = "1.4.0";
+const VERSION = "1.5.0";
 const DEFAULT_REPO = "OrT42/Gap-Scanner";
 const LS = {
   token: "gs.token", repo: "gs.repo", days: "gs.days", day: (d) => `gs.day.${d}`,
@@ -18,7 +18,7 @@ const state = {
   error: null,
   scan: null,          // {phase: "start"|"queued"|"running", since: ms} while a scan-now run is going
   filters: Object.assign(
-    { dir: "all", trend: false, market: false, news: false, watch: false, sort: "score", q: "" },
+    { dir: "all", trend: false, market: false, preferred: false, news: false, watch: false, sort: "score", q: "" },
     readJSON(LS.filters, {})
   ),
   watch: new Set(readJSON(LS.watch, [])),
@@ -97,7 +97,8 @@ const STATUS = {
 const SETUP = {
   waiting: { t: "ממתינה לנר נגדי והיפוך", c: "", i: "⏳" },
   signal: { t: "נקודת כניסה", c: "good", i: "🎯" },
-  stopped: { t: "כניסה, והסטופ נגע", c: "bad", i: "🛑" },
+  target: { t: "הגיעה ליעד 1:1", c: "good", i: "🏁" },
+  stopped: { t: "יצאה בסטופ", c: "bad", i: "🛑" },
   straight: { t: "רצה ישר, בלי כניסה", c: "", i: "➡" },
   none: { t: "בלי היפוך בזמן", c: "", i: "–" },
 };
@@ -110,7 +111,9 @@ function setupChip(r, q) {
   const detail = su.entry != null
     ? ` <b class="ltr num">${esc(su.time)} @ ${fmtPrice(su.entry)}</b>${su.result_pct != null ? ` <span class="ltr num ${su.result_pct >= 0 ? "up" : "down"}">${fmtPct(su.result_pct)}</span>` : ""}`
     : "";
-  return `<span class="chip ${x.c}">${x.i} ${x.t}${detail}</span>${spyChip(su)}`;
+  const spike = su.spike_at && su.state !== "stopped"
+    ? `<span class="chip" title="ברק: קפיצה מהירה לסטופ היא ניעור, לא יוצאים. יוצאים רק כשהמחיר מגיע לסטופ לאט">⚡ ספייק לסטופ (ניעור)</span>` : "";
+  return `<span class="chip ${x.c}">${x.i} ${x.t}${detail}</span>${spike}${spyChip(su)}`;
 }
 
 // SPY's 5-minute candle at the entry minute. Barak: no long while SPY is red (or short while green).
@@ -125,10 +128,19 @@ function spyChip(su) {
 }
 
 // Barak's rules that the scan marks on each stock.
+const WARN = {
+  foreign: ["⚠ נסחרת גם בחו״ל", "ברק: הגאפ נוצר מהמסחר בבורסה אחרת, לא מוואקום. לא סוחרים בו"],
+  beloved: ["⚠ חברה אהובה", "ברק: לא שורט בגאפ דאון על חברות מוכרות, קונים אותן בירידות"],
+  crashed: ["⚠ התרסקה אתמול", "ברק: לא לונג אחרי התרסקות, מוסדיים לא ייגעו בה"],
+};
+
 function ruleChips(r) {
   const out = [];
+  if (r.preferred) out.push(`<span class="chip good" title="ברק: כשהכול מתחבר, זו עסקה ששווה כמות גדולה מהרגיל">⭐ עסקה מועדפת</span>`);
+  for (const w of r.warnings || []) if (WARN[w]) out.push(`<span class="chip bad" title="${WARN[w][1]}">${WARN[w][0]}</span>`);
   if (r.second_gap) out.push(`<span class="chip bad" title="גם אתמול היה גאפ באותו כיוון: מתוחה מדי, סיכויים נמוכים יותר">⚠ גאפ שני ברציפות</span>`);
-  if (r.market_align === 0) out.push(`<span class="chip bad" title="ברק: לא נגד השוק">⚠ נגד השוק</span>`);
+  if (r.market_align === 0 && r.big_gap) out.push(`<span class="chip" title="ברק: גאפ גדול ממשיך בלי קשר לשוק">גאפ גדול, פחות תלוי בשוק</span>`);
+  else if (r.market_align === 0) out.push(`<span class="chip bad" title="ברק: לא נגד השוק">⚠ נגד השוק</span>`);
   else if (r.market_align === 1) out.push(`<span class="chip good">✓ עם השוק</span>`);
   if (r.near_extreme) out.push(`<span class="chip good">${r.direction === "up" ? "🏔 ליד שיא שנתי" : "🕳 ליד שפל שנתי"}</span>`);
   return out.join("");
@@ -363,10 +375,12 @@ function scoreParts(r, cfg) {
     { n: "גודל גאפ", w: s.weight_gap, f: Math.min(Math.abs(r.gap_pct) / s.gap_cap_pct, 1) },
     { n: "נפח יחסי", w: s.weight_rvol, f: Math.min((r.rvol || 0) / s.rvol_cap, 1) },
     { n: "התאמה למגמה", w: s.weight_trend, f: trend },
-    { n: "התאמה לשוק (SPY)", w: s.weight_market, f: r.market_align ?? 0.5 },
+    { n: r.big_gap ? "התאמה לשוק (גאפ גדול: מלא)" : "התאמה לשוק (SPY)", w: s.weight_market, f: r.big_gap ? 1 : r.market_align ?? 0.5 },
     { n: "ליד שיא/שפל שנתי", w: s.weight_levels, f: r.near_extreme ? 1 : 0 },
     { n: "חדשות", w: s.weight_news, f: r.news?.length ? 1 : 0 },
     ...(r.second_gap && s.second_gap_penalty ? [{ n: "גאפ שני ברציפות", w: -s.second_gap_penalty, f: 1, neg: true }] : []),
+    ...(r.warnings || []).filter((w) => WARN[w] && cfg.rules?.warning_penalty)
+      .map((w) => ({ n: WARN[w][0].replace("⚠ ", ""), w: -cfg.rules.warning_penalty, f: 1, neg: true })),
   ].filter((p) => p.w);
 }
 
@@ -376,6 +390,7 @@ function filteredRows() {
   if (f.dir !== "all") rows = rows.filter((r) => r.direction === f.dir);
   if (f.trend) rows = rows.filter((r) => r.trend === r.direction);
   if (f.market && state.data?.market) rows = rows.filter((r) => r.market_align === 1);
+  if (f.preferred) rows = rows.filter((r) => r.preferred);
   if (f.news) rows = rows.filter((r) => r.news?.length);
   if (f.watch) rows = rows.filter((r) => state.watch.has(r.symbol));
   if (f.q) {
@@ -469,6 +484,7 @@ function mainView() {
     </div>
     <button class="toggle ${f.trend ? "on" : ""}" data-tog="trend">✓ עם המגמה</button>
     ${d.market ? `<button class="toggle ${f.market ? "on" : ""}" data-tog="market">✓ עם השוק</button>` : ""}
+    ${d.rows?.some((r) => "preferred" in r) ? `<button class="toggle ${f.preferred ? "on" : ""}" data-tog="preferred">⭐ מועדפות</button>` : ""}
     <button class="toggle ${f.news ? "on" : ""}" data-tog="news">📰 עם חדשות</button>
     <button class="toggle ${f.watch ? "on" : ""}" data-tog="watch">★ במעקב${watchedHere ? ` (${watchedHere})` : ""}</button>
     <span class="grow"></span>
@@ -495,7 +511,7 @@ function trackingStats(rows) {
     <div class="stat"><div class="v num up">${n("holding")}</div><div class="l">✅ ממשיכות בכיוון הגאפ</div></div>
     <div class="stat"><div class="v num down">${n("fading")}</div><div class="l">↩ חוזרות</div></div>
     <div class="stat hide-sm"><div class="v num">${n("filled")}</div><div class="l">⛔ הגאפ נסגר</div></div>
-    ${qs.some(([, q]) => q.setup) ? `<div class="stat hide-sm"><div class="v num">${qs.filter(([, q]) => ["signal", "stopped"].includes(q.setup?.state)).length}</div><div class="l">🎯 נתנו כניסה</div></div>` : ""}
+    ${qs.some(([, q]) => q.setup) ? `<div class="stat hide-sm"><div class="v num">${qs.filter(([, q]) => ["signal", "target", "stopped"].includes(q.setup?.state)).length}</div><div class="l">🎯 נתנו כניסה</div></div>` : ""}
     <div class="stat hide-sm"><div class="v num ltr ${avg == null ? "" : avg >= 0 ? "up" : "down"}">${avg == null ? "—" : fmtPct(avg, 1)}</div><div class="l">ממוצע בכיוון הגאפ מהפתיחה</div></div>
   </section>`;
 }
@@ -598,6 +614,7 @@ function openDetail(sym) {
     { n: "שיא שנתי", v: r.high_52w },
     { n: "שפל שנתי", v: r.low_52w },
     { n: "סטופ Gap & Go", v: q?.setup?.stop },
+    { n: "יעד 1 (1:1)", v: q?.setup?.target },
   ].filter((l) => l && l.v != null).sort((a, b) => b.v - a.v);
   const tv = `https://s.tradingview.com/widgetembed/?symbol=${encodeURIComponent(r.symbol)}&interval=5&theme=${
     matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"
@@ -638,10 +655,14 @@ function openDetail(sym) {
           ${q.setup.entry != null ? `
           <div><div class="l">שעה ומחיר כניסה</div><div class="v ltr num">${esc(q.setup.time)} @ ${fmtPrice(q.setup.entry)}</div></div>
           <div><div class="l">סטופ (${r.direction === "up" ? "מתחת לנמוך" : "מעל הגבוה"})</div><div class="v ltr num">${fmtPrice(q.setup.stop)}</div></div>
-          <div><div class="l">מאז הכניסה</div><div class="v ltr num ${q.setup.result_pct >= 0 ? "up" : "down"}">${fmtPct(q.setup.result_pct)}</div></div>
+          ${q.setup.target != null ? `<div><div class="l">יעד 1 (1:1, מימוש ${cfg?.tracking?.partial_pct ?? 75}%)</div><div class="v ltr num ${q.setup.state === "target" ? "up" : ""}">${fmtPrice(q.setup.target)}${q.setup.target_at ? ` ✓ ${esc(q.setup.target_at)}` : ""}</div></div>` : ""}
+          ${q.setup.state === "stopped" ? `<div><div class="l">יציאה בסטופ</div><div class="v ltr num down">${esc(q.setup.stopped_at)} @ ${fmtPrice(q.setup.exit ?? q.setup.stop)}</div></div>` : ""}
+          ${q.setup.spike_at && q.setup.state !== "stopped" ? `<div><div class="l">ספייק לסטופ (ניעור)</div><div class="v ltr num">⚡ ${esc(q.setup.spike_at)}</div></div>` : ""}
+          ${q.setup.rest_out_at ? `<div><div class="l">היתרה חזרה לכניסה</div><div class="v ltr num">${esc(q.setup.rest_out_at)}</div></div>` : ""}
+          <div><div class="l">${q.setup.state === "target" ? "תוצאה (מימוש + יתרה)" : "מאז הכניסה"}</div><div class="v ltr num ${q.setup.result_pct >= 0 ? "up" : "down"}">${fmtPct(q.setup.result_pct)}</div></div>
           ${q.setup.market && SPY_CANDLE[q.setup.market.candle] ? `<div><div class="l">נר SPY בכניסה (5 דק׳, <span class="ltr">${esc(q.setup.market.candle_time)}</span>)</div><div class="v ${q.setup.market.aligned === true ? "up" : q.setup.market.aligned === false ? "down" : ""}">${SPY_CANDLE[q.setup.market.candle].join(" ")}${q.setup.market.aligned === false ? " · נגד העסקה" : q.setup.market.aligned ? " · תומך" : ""}</div></div>` : ""}` : ""}
         </div>
-        <p class="muted small">זיהוי אוטומטי בנרות של דקה, ב-30 הדקות הראשונות: קודם נר נגד הגאפ, ואז הנר הראשון בכיוון הגאפ. ברק לא נכנס כשהמניה רצה ישר מהפתיחה, וגם לא בלונג כש-SPY בנר אדום (או בשורט כשהוא ירוק). זו המחשה בדיעבד (עיכוב 15 דק׳), לא איתות למסחר.</p>
+        <p class="muted small">זיהוי אוטומטי בנרות של דקה, ב-30 הדקות הראשונות ולא לפני 09:35: קודם נר נגד הגאפ, ואז הנר הראשון בכיוון הגאפ ששובר את הנר הקודם. יעד ראשון 1:1 עם מימוש 75%, והיתרה עם סטופ בנקודת הכניסה. סטופ נספר רק כשנר נסגר מעברו: ספייק שחזר הוא ניעור. ברק לא נכנס כשהמניה רצה ישר מהפתיחה, וגם לא בלונג כש-SPY בנר אדום (או בשורט כשהוא ירוק). זו המחשה בדיעבד (עיכוב 15 דק׳), לא איתות למסחר.</p>
       </div>` : ""}` : ""}
       <h3 style="margin-bottom:-8px">נתוני הסריקה (טרום-מסחר)</h3>
       <div class="kv">
@@ -655,7 +676,7 @@ function openDetail(sym) {
         <div><div class="l">מגמה</div><div class="v ${r.trend === r.direction ? "up" : ""}">${TREND_HE[r.trend] || "—"}${r.trend === r.direction ? " ✓" : ""}</div></div>
         <div><div class="l">ספרד (IEX)</div><div class="v ltr num">${r.spread_pct != null ? r.spread_pct.toFixed(2) + "%" : "—"}</div></div>
         ${"prev_gap_pct" in r ? `<div><div class="l">גאפ אתמול</div><div class="v ltr num ${r.second_gap ? "down" : ""}">${r.prev_gap_pct != null ? fmtPct(r.prev_gap_pct) : "—"}${r.second_gap ? " ⚠" : ""}</div></div>` : ""}
-        ${"market_align" in r ? `<div><div class="l">השוק (${esc(state.data.market?.symbol || "SPY")})</div><div class="v ${r.market_align === 1 ? "up" : r.market_align === 0 ? "down" : ""}">${r.market_align === 1 ? "עם השוק ✓" : r.market_align === 0 ? "נגד השוק ⚠" : "שוק שטוח"}</div></div>` : ""}
+        ${"market_align" in r ? `<div><div class="l">השוק (${esc(state.data.market?.symbol || "SPY")})</div><div class="v ${r.market_align === 1 ? "up" : r.market_align === 0 ? "down" : ""}">${r.market_align === 1 ? "עם השוק ✓" : r.market_align === 0 ? (r.big_gap ? "נגד השוק · גאפ גדול" : "נגד השוק ⚠") : "שוק שטוח"}</div></div>` : ""}
         ${r.from_extreme_pct != null ? `<div><div class="l">${r.direction === "up" ? "מרחק משיא שנתי" : "מרחק משפל שנתי"}</div><div class="v ltr num ${r.near_extreme ? "up" : ""}">${fmtPct(r.from_extreme_pct)}</div></div>` : ""}
       </div>
 
