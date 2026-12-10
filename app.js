@@ -1,12 +1,13 @@
 /* Gap Scanner PWA. Reads the daily scan JSON files from a private GitHub repo. */
 "use strict";
 
-const VERSION = "1.6.0";
+const VERSION = "1.7.0";
 const DEFAULT_REPO = "OrT42/Gap-Scanner";
 const LS = {
   token: "gs.token", repo: "gs.repo", days: "gs.days", day: (d) => `gs.day.${d}`,
   filters: "gs.filters", watch: "gs.watch", lastSeen: "gs.lastSeen",
   alpacaKey: "gs.alpacaKey", alpacaSecret: "gs.alpacaSecret", liveOff: "gs.liveOff", live: (d) => `gs.live.${d}`,
+  journal: "gs.journal",
 };
 const TREND_HE = { up: "עולה", down: "יורדת", sideways: "דשדוש", unknown: "לא ידוע" };
 
@@ -103,27 +104,46 @@ const STATUS = {
   fading: { t: "חוזרת נגד הגאפ", c: "bad", i: "↩" },
   filled: { t: "הגאפ נסגר", c: "bad", i: "⛔" },
 };
-// Barak's Gap & Go entry: candles against the gap first, then the first candle back with it.
+// Barak's entry after a counter move: candles against the gap first, then the first candle back with it.
 const SETUP = {
   waiting: { t: "ממתינה לנר נגדי והיפוך", c: "", i: "⏳" },
-  signal: { t: "נקודת כניסה", c: "good", i: "🎯" },
+  signal: { t: "סטאפ אחרי תנועה נגדית", c: "good", i: "🎯" },
   target: { t: "הגיעה ליעד 1:1", c: "good", i: "🏁" },
   stopped: { t: "יצאה בסטופ", c: "bad", i: "🛑" },
   straight: { t: "רצה ישר, בלי כניסה", c: "", i: "🚫" },
   none: { t: "בלי היפוך בזמן", c: "", i: "–" },
 };
+// Gap & Go at the open (video 8): the first 1-minute candle with the gap, entry at its close.
+const GO = {
+  waiting: { t: "ממתינה לנר הראשון", c: "", i: "⏳" },
+  signal: { t: "סטאפ גאפ אנד גו", c: "good", i: "🚀" },
+  target: { t: "גאפ אנד גו: יעד 1:1", c: "good", i: "🏁" },
+  stopped: { t: "גאפ אנד גו: סטופ", c: "bad", i: "🛑" },
+  none: { t: "הנר הראשון נגד הגאפ", c: "", i: "–" },
+};
+// What each setup earned in the backtest (Jul 2025 – Dec 2026, docs/backtest-results.md in the scanner repo).
+// Costs (commission + slippage) take about 0.1R a trade off the counter-move setup, less off Gap & Go.
+const HIST = {
+  setup: "בבדיקה היסטורית (5,010 עסקאות): 51% הצלחה, ממוצע ‎−0.05R‎, ואחרי עמלות כ-‎−0.15R‎. לא הרוויח לבד.",
+  go: "בבדיקה היסטורית (2,899 עסקאות): 55% הצלחה, ממוצע ‎+0.02R‎, אחרי עמלות בערך 0.",
+  goNews: "בבדיקה היסטורית, עם דוח בחדשות (375 עסקאות): 60% הצלחה, ממוצע ‎+0.14R‎.",
+  goStrong: "בבדיקה היסטורית, פער 10%+ עם דוח (137 עסקאות): 60% הצלחה, ממוצע ‎+0.20R‎. הקבוצה הטובה ביותר, אבל מדגם קטן.",
+};
+const goHist = (r, go) => (go?.strong ? HIST.goStrong : r.earnings ? HIST.goNews : HIST.go);
 const MKT_DIR = { up: ["עולה", "up"], down: ["יורד", "down"], flat: ["שטוח", ""], unknown: ["לא ידוע", ""] };
 
 function setupChip(r, q) {
-  const su = q?.setup;
-  if (!su || !SETUP[su.state]) return "";
-  const x = SETUP[su.state];
+  return suChip(q?.go, GO, q?.go?.strong ? " 💪" : "") + suChip(q?.setup, SETUP, "");
+}
+function suChip(su, MAP, tag) {
+  if (!su || !MAP[su.state] || (MAP === GO && su.state === "none")) return "";
+  const x = MAP[su.state];
   const detail = su.entry != null
     ? ` <b class="ltr num">${esc(su.time)} @ ${fmtPrice(su.entry)}</b>${su.result_pct != null ? ` <span class="ltr num ${su.result_pct >= 0 ? "up" : "down"}">${fmtPct(su.result_pct)}</span>` : ""}`
     : "";
   const spike = su.spike_at && su.state !== "stopped"
     ? `<span class="chip" title="ברק: קפיצה מהירה לסטופ היא ניעור, לא יוצאים. יוצאים רק כשהמחיר מגיע לסטופ לאט">⚡ ספייק לסטופ (ניעור)</span>` : "";
-  return `<span class="chip ${x.c}">${x.i} ${x.t}${detail}</span>${spike}${spyChip(su)}`;
+  return `<span class="chip ${x.c}">${x.i} ${x.t}${tag}${detail}</span>${spike}${spyChip(su)}`;
 }
 
 // SPY's 5-minute candle at the entry minute. Barak: no long while SPY is red (or short while green).
@@ -152,7 +172,11 @@ function ruleChips(r) {
   if (r.market_align === 0 && r.big_gap) out.push(`<span class="chip" title="ברק: גאפ גדול ממשיך בלי קשר לשוק">גאפ גדול, פחות תלוי בשוק</span>`);
   else if (r.market_align === 0) out.push(`<span class="chip bad" title="ברק: לא נגד השוק">⚠ נגד השוק</span>`);
   else if (r.market_align === 1) out.push(`<span class="chip good">✓ עם השוק</span>`);
-  if (r.near_extreme) out.push(`<span class="chip good">${r.direction === "up" ? "🏔 ליד שיא שנתי" : "🕳 ליד שפל שנתי"}</span>`);
+  if (r.near_extreme) out.push(`<span class="chip bad" title="בבדיקה ההיסטורית זה היה חלש יותר בכל תקופה, ולכן מוריד מהציון">${r.direction === "up" ? "🏔 ליד שיא שנתי" : "🕳 ליד שפל שנתי"} · חלש היסטורית</span>`);
+  if (r.earnings) {
+    const big = Math.abs(r.gap_pct) >= (state.data?.config?.tracking?.go_strong_gap_pct ?? 10);
+    out.push(`<span class="chip ${big ? "good" : ""}" title="${big ? HIST.goStrong : HIST.goNews}">📊 דוח כספי${big ? " · פער גדול 💪" : ""}</span>`);
+  }
   return out.join("");
 }
 
@@ -195,8 +219,8 @@ function sparkline(r, q, h = 56) {
     <line x1="0" x2="${W}" y1="${y(q.open).toFixed(1)}" y2="${y(q.open).toFixed(1)}" class="ref-open"></line>
     <polyline points="${line}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"></polyline>
     <circle cx="${x(last[0]).toFixed(1)}" cy="${y(last[1]).toFixed(1)}" r="3.5" fill="${color}"></circle>
-    ${q.setup?.entry != null && slot(q.setup.time) >= 0
-      ? `<circle cx="${x(q.setup.time).toFixed(1)}" cy="${y(q.setup.entry).toFixed(1)}" r="4" class="entry-dot"></circle>` : ""}
+    ${[q.go, q.setup].filter((su) => su?.entry != null && slot(su.time) >= 0)
+      .map((su) => `<circle cx="${x(su.time).toFixed(1)}" cy="${y(su.entry).toFixed(1)}" r="4" class="entry-dot"></circle>`).join("")}
   </svg>
   <div class="spark-axis ltr"><span>09:30</span><span class="muted" dir="rtl">קו מלא: פתיחה · מקווקו: סגירה קודמת</span><span>16:00</span></div>`;
 }
@@ -392,6 +416,7 @@ function scoreParts(r, cfg) {
     { n: "התאמה למגמה", w: s.weight_trend, f: trend },
     { n: r.big_gap ? "התאמה לשוק (גאפ גדול: מלא)" : "התאמה לשוק (SPY)", w: s.weight_market, f: r.big_gap ? 1 : r.market_align ?? 0.5 },
     { n: "ליד שיא/שפל שנתי", w: s.weight_levels, f: r.near_extreme ? 1 : 0 },
+    ...(r.near_extreme && s.near_extreme_penalty ? [{ n: "ליד שיא/שפל שנתי (חלש היסטורית)", w: -s.near_extreme_penalty, f: 1, neg: true }] : []),
     { n: "חדשות", w: s.weight_news, f: r.news?.length ? 1 : 0 },
     ...(r.second_gap && s.second_gap_penalty ? [{ n: "גאפ שני ברציפות", w: -s.second_gap_penalty, f: 1, neg: true }] : []),
     ...(r.warnings || []).filter((w) => WARN[w] && cfg.rules?.warning_penalty)
@@ -438,6 +463,7 @@ function topBar() {
     <div class="spacer"></div>
     <button class="scan-btn ${state.scan ? "busy" : ""} ${!state.scan && buttonMode() === "closed" ? "done" : ""}" data-act="scan" ${state.scan || buttonMode() === "closed" ? "disabled" : ""}>${scanLabel()}</button>
     <button class="icon-btn ${state.loading ? "spin" : ""}" data-act="refresh" aria-label="רענון"><span>⟳</span></button>
+    <button class="icon-btn" data-act="journal" aria-label="יומן עסקאות" title="יומן עסקאות"><span>📒</span></button>
     <button class="icon-btn" data-act="settings" aria-label="הגדרות"><span>⚙</span></button>
   </header>`;
 }
@@ -563,7 +589,7 @@ function trackingStats(rows) {
     <div class="stat"><div class="v num up">${n("holding")}</div><div class="l">✅ ממשיכות בכיוון הגאפ</div></div>
     <div class="stat"><div class="v num down">${n("fading")}</div><div class="l">↩ חוזרות</div></div>
     <div class="stat hide-sm"><div class="v num">${n("filled")}</div><div class="l">⛔ הגאפ נסגר</div></div>
-    ${qs.some(([, q]) => q.setup) ? `<div class="stat hide-sm"><div class="v num">${qs.filter(([, q]) => ["signal", "target", "stopped"].includes(q.setup?.state)).length}</div><div class="l">🎯 נתנו כניסה</div></div>` : ""}
+    ${qs.some(([, q]) => q.setup) ? `<div class="stat hide-sm"><div class="v num">${qs.filter(([, q]) => ["signal", "target", "stopped"].includes(q.go?.state)).length} · ${qs.filter(([, q]) => ["signal", "target", "stopped"].includes(q.setup?.state)).length}</div><div class="l">סטאפים: 🚀 · 🎯</div></div>` : ""}
     <div class="stat hide-sm"><div class="v num ltr ${avg == null ? "" : avg >= 0 ? "up" : "down"}">${avg == null ? "—" : fmtPct(avg, 1)}</div><div class="l">ממוצע בכיוון הגאפ מהפתיחה</div></div>
   </section>`;
 }
@@ -663,22 +689,32 @@ function detailTrack(r) {
         <div><div class="l">גאפ בפתיחה</div><div class="v ltr num">${fmtPct(q.open_gap_pct)}</div></div>
         <div><div class="l">סגירת הגאפ</div><div class="v ltr num">${Math.min(Math.round(q.gap_fill_pct), 100)}%</div></div>
       </div>
-      ${q.setup ? `<div>
-        <h3>כניסת Gap & Go (לפי ברק)</h3>
+      ${q.go && q.go.state !== "none" ? setupBlock(r, q.go, GO, "🚀 גאפ אנד גו בפתיחה (סרטון 8)",
+        `הנר הראשון של דקה נסגר בכיוון הגאפ: כניסה בסגירתו, סטופ מעבר לקצה שלו בתוספת <span class="ltr">${cfg?.tracking?.go_stop_atr ?? 0.1} ATR</span> (ומעבר למספר עגול קרוב). ברק נכנס כך ב-BIRK, בכמות קטנה מהרגיל כי זה מסוכן יותר. ${goHist(r, q.go)}`) : ""}
+      ${q.setup ? setupBlock(r, q.setup, SETUP, "🎯 סטאפ אחרי תנועה נגדית",
+        `זיהוי אוטומטי בנרות של דקה, ב-30 הדקות הראשונות ולא לפני 09:35: קודם נר נגד הגאפ, ואז הנר הראשון בכיוון הגאפ ששובר את הנר הקודם. ברק לא נכנס כשהמניה רצה ישר מהפתיחה, וגם לא בלונג כש-SPY בנר אדום (או בשורט כשהוא ירוק). ${HIST.setup}`) : ""}
+      <p class="muted small">יעד ראשון 1:1 עם מימוש ${cfg?.tracking?.partial_pct ?? 75}%, והיתרה עם סטופ בנקודת הכניסה. סטופ נספר רק כשנר נסגר מעברו: ספייק שחזר הוא ניעור. ${isLive() ? "בלייב: נתוני IEX בזמן אמת (נפח חלקי)." : "זו המחשה בדיעבד (עיכוב 15 דק׳)."} סטאפ הוא לא איתות למסחר: ההחלטה שלך.
+        <button class="linkbtn" data-act="journal-add" data-sym="${esc(r.symbol)}">📒 לרשום עסקה ביומן</button></p>`;
+}
+
+function setupBlock(r, su, MAP, title, note) {
+  const cfg = state.data.config, x = MAP[su.state];
+  return `<div>
+        <h3>${title}${su.strong ? " · 💪" : ""}</h3>
         <div class="kv">
-          <div><div class="l">מצב</div><div class="v ${SETUP[q.setup.state]?.c === "good" ? "up" : SETUP[q.setup.state]?.c === "bad" ? "down" : ""}">${SETUP[q.setup.state]?.i || ""} ${SETUP[q.setup.state]?.t || "—"}</div></div>
-          ${q.setup.entry != null ? `
-          <div><div class="l">שעה ומחיר כניסה</div><div class="v ltr num">${esc(q.setup.time)} @ ${fmtPrice(q.setup.entry)}</div></div>
-          <div><div class="l">סטופ (${r.direction === "up" ? "מתחת לנמוך" : "מעל הגבוה"})</div><div class="v ltr num">${fmtPrice(q.setup.stop)}</div></div>
-          ${q.setup.target != null ? `<div><div class="l">יעד 1 (1:1, מימוש ${cfg?.tracking?.partial_pct ?? 75}%)</div><div class="v ltr num ${q.setup.state === "target" ? "up" : ""}">${fmtPrice(q.setup.target)}${q.setup.target_at ? ` ✓ ${esc(q.setup.target_at)}` : ""}</div></div>` : ""}
-          ${q.setup.state === "stopped" ? `<div><div class="l">יציאה בסטופ</div><div class="v ltr num down">${esc(q.setup.stopped_at)} @ ${fmtPrice(q.setup.exit ?? q.setup.stop)}</div></div>` : ""}
-          ${q.setup.spike_at && q.setup.state !== "stopped" ? `<div><div class="l">ספייק לסטופ (ניעור)</div><div class="v ltr num">⚡ ${esc(q.setup.spike_at)}</div></div>` : ""}
-          ${q.setup.rest_out_at ? `<div><div class="l">היתרה חזרה לכניסה</div><div class="v ltr num">${esc(q.setup.rest_out_at)}</div></div>` : ""}
-          <div><div class="l">${q.setup.state === "target" ? "תוצאה (מימוש + יתרה)" : "מאז הכניסה"}</div><div class="v ltr num ${q.setup.result_pct >= 0 ? "up" : "down"}">${fmtPct(q.setup.result_pct)}</div></div>
-          ${q.setup.market && SPY_CANDLE[q.setup.market.candle] ? `<div><div class="l">נר SPY בכניסה (5 דק׳, <span class="ltr">${esc(q.setup.market.candle_time)}</span>)</div><div class="v ${q.setup.market.aligned === true ? "up" : q.setup.market.aligned === false ? "down" : ""}">${SPY_CANDLE[q.setup.market.candle].join(" ")}${q.setup.market.aligned === false ? " · נגד העסקה" : q.setup.market.aligned ? " · תומך" : ""}</div></div>` : ""}` : ""}
+          <div><div class="l">מצב</div><div class="v ${x?.c === "good" ? "up" : x?.c === "bad" ? "down" : ""}">${x?.i || ""} ${x?.t || "—"}</div></div>
+          ${su.entry != null ? `
+          <div><div class="l">שעה ומחיר כניסה</div><div class="v ltr num">${esc(su.time)} @ ${fmtPrice(su.entry)}</div></div>
+          <div><div class="l">סטופ (${r.direction === "up" ? "מתחת לנמוך" : "מעל הגבוה"})</div><div class="v ltr num">${fmtPrice(su.stop)}</div></div>
+          ${su.target != null ? `<div><div class="l">יעד 1 (1:1, מימוש ${cfg?.tracking?.partial_pct ?? 75}%)</div><div class="v ltr num ${su.state === "target" ? "up" : ""}">${fmtPrice(su.target)}${su.target_at ? ` ✓ ${esc(su.target_at)}` : ""}</div></div>` : ""}
+          ${su.state === "stopped" ? `<div><div class="l">יציאה בסטופ</div><div class="v ltr num down">${esc(su.stopped_at)} @ ${fmtPrice(su.exit ?? su.stop)}</div></div>` : ""}
+          ${su.spike_at && su.state !== "stopped" ? `<div><div class="l">ספייק לסטופ (ניעור)</div><div class="v ltr num">⚡ ${esc(su.spike_at)}</div></div>` : ""}
+          ${su.rest_out_at ? `<div><div class="l">היתרה חזרה לכניסה</div><div class="v ltr num">${esc(su.rest_out_at)}</div></div>` : ""}
+          <div><div class="l">${su.state === "target" ? "תוצאה (מימוש + יתרה)" : "מאז הכניסה"}</div><div class="v ltr num ${su.result_pct >= 0 ? "up" : "down"}">${fmtPct(su.result_pct)}</div></div>
+          ${su.market && SPY_CANDLE[su.market.candle] ? `<div><div class="l">נר SPY בכניסה (5 דק׳, <span class="ltr">${esc(su.market.candle_time)}</span>)</div><div class="v ${su.market.aligned === true ? "up" : su.market.aligned === false ? "down" : ""}">${SPY_CANDLE[su.market.candle].join(" ")}${su.market.aligned === false ? " · נגד העסקה" : su.market.aligned ? " · תומך" : ""}</div></div>` : ""}` : ""}
         </div>
-        <p class="muted small">זיהוי אוטומטי בנרות של דקה, ב-30 הדקות הראשונות ולא לפני 09:35: קודם נר נגד הגאפ, ואז הנר הראשון בכיוון הגאפ ששובר את הנר הקודם. יעד ראשון 1:1 עם מימוש 75%, והיתרה עם סטופ בנקודת הכניסה. סטופ נספר רק כשנר נסגר מעברו: ספייק שחזר הוא ניעור. ברק לא נכנס כשהמניה רצה ישר מהפתיחה, וגם לא בלונג כש-SPY בנר אדום (או בשורט כשהוא ירוק). ${isLive() ? "בלייב: נתוני IEX בזמן אמת (נפח חלקי), לא איתות למסחר." : "זו המחשה בדיעבד (עיכוב 15 דק׳), לא איתות למסחר."}</p>
-      </div>` : ""}`;
+        <p class="muted small">${note}</p>
+      </div>`;
 }
 
 /* ---------------- detail sheet ---------------- */
@@ -703,8 +739,10 @@ function openDetail(sym) {
     { n: `ממוצע נע ${cfg?.trend?.sma_long ?? 50}`, v: r.sma_long },
     { n: "שיא שנתי", v: r.high_52w },
     { n: "שפל שנתי", v: r.low_52w },
-    { n: "סטופ Gap & Go", v: q?.setup?.stop },
-    { n: "יעד 1 (1:1)", v: q?.setup?.target },
+    { n: "🚀 סטופ גאפ אנד גו", v: q?.go?.stop },
+    { n: "🚀 יעד 1 (1:1)", v: q?.go?.target },
+    { n: "🎯 סטופ אחרי תנועה נגדית", v: q?.setup?.stop },
+    { n: "🎯 יעד 1 (1:1)", v: q?.setup?.target },
   ].filter((l) => l && l.v != null).sort((a, b) => b.v - a.v);
   const tv = `https://s.tradingview.com/widgetembed/?symbol=${encodeURIComponent(r.symbol)}&interval=5&theme=${
     matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"
@@ -777,11 +815,14 @@ function openDetail(sym) {
 function openSheet(html) {
   const root = $("#sheet-root");
   root.innerHTML = `<div class="scrim" data-act="close"></div><aside class="sheet" role="dialog" aria-modal="true">${html}</aside>`;
+  root.oninput = null;
   document.body.style.overflow = "hidden";
   if (location.hash !== "#sheet") history.pushState({ sheet: true }, "", "#sheet");
   root.onclick = (e) => {
     const star = e.target.closest("[data-star]");
     if (star) return toggleWatch(star.dataset.star, star);
+    const add = e.target.closest("[data-act=journal-add]");
+    if (add) return openJournal(prefillFor(add.dataset.sym));
     if (e.target.closest("[data-act=close]")) closeSheet();
   };
 }
@@ -802,6 +843,169 @@ function toggleWatch(sym, btn) {
   if (btn) { btn.classList.toggle("on", on); btn.textContent = on ? "★" : "☆"; }
   toast(on ? `${sym} נוספה למעקב` : `${sym} הוסרה מהמעקב`);
   render();
+}
+
+/* ---------------- trade journal (on this device only) ----------------
+ * The backtest found no edge in the mechanical rules, so the open question is whether YOUR decisions
+ * have one. Every trade (paper too) goes here; the summary answers that after 50-100 trades. */
+const SETUP_HE = { go: "🚀 גאפ אנד גו", setup: "🎯 אחרי תנועה נגדית", other: "אחר" };
+const journal = () => readJSON(LS.journal, []);
+const saveJournal = (list) => writeJSON(LS.journal, list);
+const num = (v) => (v === "" || v == null || Number.isNaN(+v) ? null : +v);
+
+function tradeCalc(t) {
+  const sgn = t.side === "long" ? 1 : -1;
+  const risk = t.stop != null ? Math.abs(t.entry - t.stop) : null;
+  if (t.exit == null) return { open: true, risk, riskUsd: risk != null && t.shares ? risk * t.shares : null };
+  const per = (t.exit - t.entry) * sgn;
+  return { open: false, risk, R: risk ? per / risk : null, pnl: t.shares ? per * t.shares : null,
+    riskUsd: risk != null && t.shares ? risk * t.shares : null };
+}
+
+function journalSummary(list) {
+  const done = list.map((t) => ({ t, c: tradeCalc(t) })).filter((x) => !x.c.open);
+  const line = (xs, name) => {
+    if (!xs.length) return "";
+    const rs = xs.filter((x) => x.c.R != null).map((x) => x.c.R);
+    const wins = xs.filter((x) => (x.c.R ?? x.c.pnl ?? 0) > 0).length;
+    const pnl = xs.reduce((a, x) => a + (x.c.pnl || 0), 0);
+    const avg = rs.length ? rs.reduce((a, b) => a + b, 0) / rs.length : null;
+    return `<div class="jrow"><b>${name}</b><span class="ltr num">${xs.length}</span>
+      <span class="ltr num">${Math.round((wins / xs.length) * 100)}%</span>
+      <span class="ltr num ${avg == null ? "" : avg >= 0 ? "up" : "down"}">${avg == null ? "—" : `${avg >= 0 ? "+" : ""}${avg.toFixed(2)}R`}</span>
+      <span class="ltr num ${pnl >= 0 ? "up" : "down"}">${pnl >= 0 ? "+" : "−"}$${Math.abs(pnl).toFixed(0)}</span></div>`;
+  };
+  if (!done.length) return `<p class="muted">עדיין אין עסקאות סגורות. אחרי 50 עד 100 עסקאות יהיה אפשר לראות אם ההחלטות שלך עושות יותר טוב מהמערכת (‎−0.15R‎ אחרי עמלות בסטאפ אחרי תנועה נגדית).</p>`;
+  const plan = done.filter((x) => x.t.followed), off = done.filter((x) => !x.t.followed);
+  return `<div class="jsum">
+    <div class="jrow head"><span></span><span>עסקאות</span><span>הצלחה</span><span>ממוצע</span><span>רווח</span></div>
+    ${line(done, "הכול")}
+    ${Object.keys(SETUP_HE).map((k) => line(done.filter((x) => x.t.setup === k), SETUP_HE[k])).join("")}
+    ${line(plan, "לפי התוכנית")}${line(off, "סטיתי מהתוכנית")}
+  </div>
+  ${done.length < 50 ? `<p class="muted small">${done.length} עסקאות סגורות. מתחת ל-50 המספרים עדיין רועשים מאוד.</p>` : ""}`;
+}
+
+function prefillFor(sym) {
+  const r = state.data?.rows?.find((x) => x.symbol === sym);
+  if (!r) return { sym };
+  const q = tq(r);
+  const su = [q?.go, q?.setup].find((x) => x?.entry != null);
+  return { sym, side: r.direction === "up" ? "long" : "short", setup: su ? (su === q?.go ? "go" : "setup") : "other",
+    entry: su?.entry, stop: su?.stop, target: su?.target };
+}
+
+function journalForm(t = {}) {
+  const v = (x) => (x == null ? "" : esc(String(x)));
+  const f = (id, label, val, type = "number", extra = "") =>
+    `<div class="field"><label for="j-${id}">${label}</label><input id="j-${id}" type="${type}" ${type === "number" ? 'step="any" inputmode="decimal"' : ""} value="${v(val)}" ${extra}></div>`;
+  return `<form class="jform" data-id="${v(t.id)}" onsubmit="return false">
+    <div class="jgrid">
+      ${f("date", "תאריך", t.date || nyNow().date, "date")}
+      ${f("sym", "מניה", t.sym, "text", 'autocapitalize="characters" spellcheck="false" maxlength="10"')}
+      <div class="field"><label for="j-side">כיוון</label><select id="j-side">
+        <option value="short" ${t.side === "short" ? "selected" : ""}>שורט</option>
+        <option value="long" ${t.side === "long" ? "selected" : ""}>לונג</option></select></div>
+      <div class="field"><label for="j-setup">סטאפ</label><select id="j-setup">
+        ${Object.entries(SETUP_HE).map(([k, n]) => `<option value="${k}" ${t.setup === k ? "selected" : ""}>${n}</option>`).join("")}</select></div>
+      ${f("shares", "כמות מניות", t.shares)}
+      ${f("entry", "מחיר כניסה", t.entry)}
+      ${f("stop", "סטופ", t.stop)}
+      ${f("target", "יעד", t.target)}
+      ${f("exit", "מחיר יציאה ממוצע (ריק = פתוחה)", t.exit)}
+    </div>
+    <label class="check"><input id="j-followed" type="checkbox" ${t.followed !== false ? "checked" : ""}> עבדתי לפי התוכנית (כניסה, סטופ ויעד כמו שתכננתי)</label>
+    <div class="field"><label for="j-note">הערות: למה נכנסתי, מה קרה, מה למדתי</label><textarea id="j-note" rows="3" dir="auto">${v(t.note)}</textarea></div>
+    <div class="row">
+      <button class="btn primary" data-act="j-save">${t.id ? "עדכון" : "שמירה"}</button>
+      ${t.id ? `<button class="btn" data-act="j-new">עסקה חדשה</button>` : ""}
+      <span class="muted small" data-jcalc></span>
+    </div>
+  </form>`;
+}
+
+function journalList(list) {
+  if (!list.length) return "";
+  return `<div class="jlist">${list.slice().sort((a, b) => (b.date + b.id).localeCompare(a.date + a.id)).map((t) => {
+    const c = tradeCalc(t);
+    return `<div class="jitem">
+      <div><b class="ltr">${esc(t.sym)}</b> · ${t.side === "long" ? "לונג" : "שורט"} · ${SETUP_HE[t.setup] || ""}${t.followed ? "" : " · <span class=\"down\">סטיתי</span>"}
+        <div class="muted small"><span class="ltr num">${esc(t.date)}</span> · <span class="ltr num">${t.shares ?? "—"} @ ${fmtPrice(t.entry)}</span> · סטופ <span class="ltr num">${fmtPrice(t.stop)}</span>${t.note ? ` · <span dir="auto">${esc(t.note.slice(0, 80))}</span>` : ""}</div></div>
+      <div class="jres">${c.open ? `<span class="chip">פתוחה</span>`
+        : `<span class="ltr num ${(c.R ?? c.pnl) >= 0 ? "up" : "down"}">${c.R != null ? `${c.R >= 0 ? "+" : ""}${c.R.toFixed(2)}R` : ""}${c.pnl != null ? ` · ${c.pnl >= 0 ? "+" : "−"}$${Math.abs(c.pnl).toFixed(0)}` : ""}</span>`}
+        <button class="linkbtn" data-jedit="${esc(t.id)}">עריכה</button>
+        <button class="linkbtn danger" data-jdel="${esc(t.id)}">מחיקה</button></div>
+    </div>`;
+  }).join("")}</div>`;
+}
+
+function journalCsv(list) {
+  const cols = ["date", "sym", "side", "setup", "shares", "entry", "stop", "target", "exit", "followed", "R", "pnl", "note"];
+  const cell = (x) => { const s = x == null ? "" : String(x); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const rows = list.map((t) => { const c = tradeCalc(t); return cols.map((k) => cell(k === "R" ? c.R?.toFixed(3) : k === "pnl" ? c.pnl?.toFixed(2) : t[k])).join(","); });
+  return "﻿" + [cols.join(","), ...rows].join("\n");
+}
+
+function openJournal(prefill = null) {
+  const list = journal();
+  openSheet(`
+    <header><div class="title"><div class="sym">📒 יומן עסקאות</div><div class="name">נשמר רק במכשיר הזה</div></div>
+      <button class="icon-btn" data-act="close" aria-label="סגירה"><span>✕</span></button></header>
+    <div class="body">
+      <div class="panel" style="margin:0"><b>הסיכום שלך</b>${journalSummary(list)}</div>
+      <div class="panel" style="margin:0"><b>${prefill?.id ? "עריכת עסקה" : "עסקה חדשה"}</b>${journalForm(prefill || {})}</div>
+      ${journalList(list)}
+      <div class="row">${list.length ? `<button class="btn" data-act="j-csv">ייצוא ל-CSV</button>` : ""}</div>
+      <p class="foot">R = הרווח או ההפסד ביחידות של הסיכון (המרחק מהכניסה לסטופ). ‎+1R‎ = הרווחת כמו שסיכנת.</p>
+    </div>`);
+  const root = $("#sheet-root");
+  const prev = root.onclick;
+  const read = () => {
+    const g = (id) => $(`#j-${id}`, root)?.value ?? "";
+    return { id: $(".jform", root).dataset.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, date: g("date"), sym: g("sym").trim().toUpperCase(),
+      side: g("side"), setup: g("setup"), shares: num(g("shares")), entry: num(g("entry")), stop: num(g("stop")),
+      target: num(g("target")), exit: num(g("exit")), followed: $("#j-followed", root).checked, note: g("note").trim() };
+  };
+  const calc = () => {
+    if (!$(".jform", root)) return;
+    const t = read(), out = $("[data-jcalc]", root);
+    if (!out || t.entry == null || t.stop == null) { if (out) out.textContent = ""; return; }
+    const c = tradeCalc(t);
+    out.innerHTML = [c.riskUsd != null ? `סיכון <span class="ltr num">$${c.riskUsd.toFixed(0)}</span>` : "",
+      t.target != null && c.risk ? `יחס <span class="ltr num">1:${(Math.abs(t.target - t.entry) / c.risk).toFixed(1)}</span>` : "",
+      c.R != null ? `תוצאה <span class="ltr num">${c.R >= 0 ? "+" : ""}${c.R.toFixed(2)}R</span>` : ""].filter(Boolean).join(" · ");
+  };
+  root.oninput = calc;
+  calc();
+  root.onclick = (e) => {
+    if (e.target.closest("[data-act=j-save]")) {
+      const t = read();
+      if (!symOk(t.sym) || t.entry == null || !t.date) return toast("חסרים מניה, תאריך או מחיר כניסה");
+      if (t.stop != null && (t.side === "long" ? t.stop >= t.entry : t.stop <= t.entry)) return toast(t.side === "long" ? "בלונג הסטופ מתחת לכניסה" : "בשורט הסטופ מעל הכניסה");
+      const all = journal().filter((x) => x.id !== t.id);
+      saveJournal([...all, t]);
+      toast(`${t.sym} נשמרה ביומן`);
+      return openJournal();
+    }
+    if (e.target.closest("[data-act=j-new]")) return openJournal();
+    const ed = e.target.closest("[data-jedit]");
+    if (ed) return openJournal(journal().find((x) => x.id === ed.dataset.jedit));
+    const del = e.target.closest("[data-jdel]");
+    if (del) {
+      const t = journal().find((x) => x.id === del.dataset.jdel);
+      if (t && confirm(`למחוק את ${t.sym} מ-${t.date}?`)) { saveJournal(journal().filter((x) => x.id !== t.id)); openJournal(); }
+      return;
+    }
+    if (e.target.closest("[data-act=j-csv]")) {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([journalCsv(journal())], { type: "text/csv" }));
+      a.download = `gap-journal-${nyNow().date}.csv`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      return;
+    }
+    prev(e);
+  };
 }
 
 /* ---------------- settings / setup ---------------- */
@@ -1052,8 +1256,9 @@ function computeLive() {
     market = Live.marketQuote(s.bars, now, d.market?.prev_close, s.cur) || d.tracking?.market || null;
     const sess = s.bars.filter((b) => b.m >= Live.OPEN && b.m < now);
     for (const r of rows) {
-      const su = quotes[r.symbol]?.setup;
-      if (su?.time && su === quotes[r.symbol].setup && !su.market) su.market = Live.marketAt(sess, su.time, r.direction === "up");
+      for (const su of [quotes[r.symbol]?.setup, quotes[r.symbol]?.go]) {
+        if (su?.time && !su.market && quotes[r.symbol] !== d.tracking?.quotes?.[r.symbol]) su.market = Live.marketAt(sess, su.time, r.direction === "up");
+      }
     }
     // SPY trades every minute: a run of missing SPY minutes means the app was closed then.
     const have = new Set(sess.map((b) => b.m));
@@ -1072,25 +1277,28 @@ function computeLive() {
 // A new entry, target or stop since the last check: a toast, a beep and a vibration.
 function liveAlerts(view, ny) {
   const L = state.live, next = {};
-  for (const [sym, q] of Object.entries(view.quotes)) next[sym] = q.setup?.state || "";
+  for (const [sym, q] of Object.entries(view.quotes)) next[sym] = { setup: q.setup?.state || "", go: q.go?.state || "" };
   const prev = L.prev;
   L.prev = next;
   if (!prev) return;
   const partial = state.data.config?.tracking?.partial_pct ?? 75;
   for (const r of state.data.rows || []) {
-    const su = view.quotes[r.symbol]?.setup;
-    if (!su || prev[r.symbol] === su.state) continue;
-    const at = { signal: su.time, target: su.target_at, stopped: su.stopped_at }[su.state];
-    if (!at || ny.min - Live.toMin(at) > 3) continue;   // only what just happened, not history filled in late
-    const side = r.direction === "up" ? "לונג" : "שורט";
-    const msg = {
-      signal: `🎯 ${r.symbol}: נקודת כניסה ל${side} ${su.time} @ ${fmtPrice(su.entry)} · סטופ ${fmtPrice(su.stop)}${su.market?.aligned === false ? " · ⚠ SPY נגד" : ""}`,
-      target: `🏁 ${r.symbol}: הגיעה ליעד 1:1 (${fmtPrice(su.target)}) · לממש ${partial}% ולהזיז סטופ לכניסה`,
-      stopped: `🛑 ${r.symbol}: נר נסגר מעבר לסטופ ${fmtPrice(su.stop)}`,
-    }[su.state];
-    toast(msg, 9000);
-    beep(su.state);
-    try { navigator.vibrate?.(su.state === "stopped" ? [400] : [200, 100, 200]); } catch {}
+    for (const key of ["go", "setup"]) {
+      const su = view.quotes[r.symbol]?.[key];
+      if (!su || prev[r.symbol]?.[key] === su.state) continue;
+      const at = { signal: su.time, target: su.target_at, stopped: su.stopped_at }[su.state];
+      if (!at || ny.min - Live.toMin(at) > 3) continue;   // only what just happened, not history filled in late
+      const side = r.direction === "up" ? "לונג" : "שורט";
+      const name = key === "go" ? `🚀 גאפ אנד גו${su.strong ? " 💪" : ""}` : "🎯 סטאפ";
+      const msg = {
+        signal: `${name} ${r.symbol}: ${side} ${su.time} @ ${fmtPrice(su.entry)} · סטופ ${fmtPrice(su.stop)}${su.market?.aligned === false ? " · ⚠ SPY נגד" : ""}`,
+        target: `🏁 ${r.symbol}: הגיעה ליעד 1:1 (${fmtPrice(su.target)}) · לממש ${partial}% ולהזיז סטופ לכניסה`,
+        stopped: `🛑 ${r.symbol}: נר נסגר מעבר לסטופ ${fmtPrice(su.stop)}`,
+      }[su.state];
+      toast(msg, 9000);
+      beep(su.state);
+      try { navigator.vibrate?.(su.state === "stopped" ? [400] : [200, 100, 200]); } catch {}
+    }
   }
 }
 
@@ -1198,6 +1406,7 @@ function bindMain(root) {
     const act = t.closest("[data-act]")?.dataset.act;
     if (act === "refresh") return load({ quiet: false });
     if (act === "settings") return openSettings();
+    if (act === "journal") return openJournal();
     if (act === "scan") return scanNow();
     if (act === "older" || act === "newer") {
       const i = state.days.findIndex((x) => x.date === state.current) + (act === "older" ? 1 : -1);

@@ -266,3 +266,21 @@ button.badge { font: inherit; font-size: .78rem; cursor: pointer; }
 .help summary { cursor: pointer; color: var(--accent); font-weight: 600; margin-top: 4px; }
 .help ol { padding-inline-start: 20px; }
 .help li { margin: 6px 0; }
+
+/* ---------- setups and the trade journal (1.7.0) ---------- */
+.linkbtn { background: none; border: 0; padding: 0 4px; color: var(--accent); font-weight: 600; cursor: pointer; }
+.linkbtn.danger { color: var(--down); }
+.field select, .field textarea {
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 11px 13px;
+}
+.field textarea { resize: vertical; }
+.jgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 10px; }
+.jgrid .field { margin: 8px 0; }
+.jgrid .field input { min-width: 0; }
+@media (max-width: 560px) { .jgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.jsum { display: grid; gap: 4px; margin-top: 8px; }
+.jrow { display: grid; grid-template-columns: minmax(0, 1.6fr) repeat(4, minmax(0, 1fr)); gap: 8px; align-items: baseline; font-size: .9rem; }
+.jrow.head { color: var(--muted); font-size: .78rem; }
+.jlist { display: grid; gap: 6px; }
+.jitem { display: flex; justify-content: space-between; gap: 12px; align-items: center; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; }
+.jres { display: flex; align-items: center; gap: 4px; white-space: nowrap; }

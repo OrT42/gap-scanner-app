@@ -44,26 +44,27 @@ const Live = (() => {
     return out;
   }
 
-  function setupOf(session, up, cutoff, minutes = 30, noEntry = 5, targetR = 1.0) {
-    const end = OPEN + minutes, earliest = OPEN + noEntry;
-    let counter = false, extreme = null, entry = null, prev = null;
+  // Barak (video 8): a stop goes just beyond a round number (27.01, not 26.95), when one is near.
+  function roundStop(stop, entry, up, reach = 0.25) {
+    const risk = Math.abs(entry - stop);
+    if (risk <= 0 || !reach) return stop;
+    const whole = up ? Math.floor(stop + 1e-9) : Math.ceil(stop - 1e-9);
+    if (Math.abs(whole - stop) > reach * risk) return stop;
+    return rnd(up ? whole - 0.01 : whole + 0.01);
+  }
+
+  function plan(entry, stop, up, targetR, reach) {
+    if (reach) stop = roundStop(stop, entry, up, reach);
+    const risk = Math.abs(entry - stop);
+    return { entry, stop, target: rnd(up ? entry + risk * targetR : entry - risk * targetR, 4) };
+  }
+
+  // After the entry: a wick through the stop is a shakeout, a close beyond it is the exit;
+  // after the first target the rest is held with the stop at the entry.
+  function follow(entry, bars, up) {
     const beyond = (px, lvl) => (up ? px <= lvl : px >= lvl);
-    for (const b of session) {
+    for (const b of bars) {
       const t = hhmm(b.m);
-      if (entry === null) {
-        if (b.m >= end) break;
-        if (up ? b.c < b.o : b.c > b.o) counter = true;
-        if (counter) extreme = up ? Math.min(extreme ?? b.l, b.l) : Math.max(extreme ?? b.h, b.h);
-        const breaks = prev !== null && (up ? b.c > prev.h : b.c < prev.l);
-        const withGap = up ? b.c > b.o : b.c < b.o;
-        if (counter && withGap && breaks && b.m >= earliest) {
-          const risk = Math.abs(b.c - extreme);
-          entry = { state: "signal", time: t, entry: b.c, stop: extreme,
-            target: rnd(up ? b.c + risk * targetR : b.c - risk * targetR, 4) };
-        }
-        prev = b;
-        continue;
-      }
       if (entry.state === "signal") {
         if (beyond(b.c, entry.stop)) { Object.assign(entry, { state: "stopped", stopped_at: t, exit: b.c }); break; }
         if (beyond(up ? b.l : b.h, entry.stop) && !("spike_at" in entry)) entry.spike_at = t;
@@ -72,9 +73,37 @@ const Live = (() => {
         entry.rest_out_at = t;
       }
     }
-    if (entry) return entry;
+    return entry;
+  }
+
+  function setupOf(session, up, cutoff, minutes = 30, noEntry = 5, targetR = 1.0, reach = null) {
+    const end = OPEN + minutes, earliest = OPEN + noEntry;
+    let counter = false, extreme = null, prev = null;
+    for (let i = 0; i < session.length; i++) {
+      const b = session[i];
+      if (b.m >= end) break;
+      if (up ? b.c < b.o : b.c > b.o) counter = true;
+      if (counter) extreme = up ? Math.min(extreme ?? b.l, b.l) : Math.max(extreme ?? b.h, b.h);
+      const breaks = prev !== null && (up ? b.c > prev.h : b.c < prev.l);
+      const withGap = up ? b.c > b.o : b.c < b.o;
+      if (counter && withGap && breaks && b.m >= earliest) {
+        const entry = { state: "signal", time: hhmm(b.m), ...plan(b.c, extreme, up, targetR, reach) };
+        return follow(entry, session.slice(i + 1), up);
+      }
+      prev = b;
+    }
     if (cutoff < end) return { state: "waiting" };
     return { state: counter ? "none" : "straight" };
+  }
+
+  // Gap & Go at the open (video 8): the first 1-minute candle with the gap, enter at its close.
+  function goSetupOf(session, up, atr, stopAtr = 0.1, targetR = 1.0, reach = null) {
+    if (!session.length) return { state: "waiting" };
+    const b = session[0];
+    if (b.m !== OPEN || !(up ? b.c > b.o : b.c < b.o)) return { state: "none" };
+    const pad = atr ? stopAtr * atr : 0;
+    const entry = { state: "signal", time: hhmm(b.m), ...plan(b.c, up ? b.l - pad : b.h + pad, up, targetR, reach) };
+    return follow(entry, session.slice(1), up);
   }
 
   function marketAt(session, time, up) {
@@ -119,8 +148,11 @@ const Live = (() => {
     const fill = gapAtOpen === 0 || (gapAtOpen > 0) !== up ? 100 : Math.max(0, ((op - price) / gapAtOpen) * 100);
     const changeOpen = pct(op, price);
     const session = bars.filter((b) => b.m >= OPEN && b.m < Math.min(cutoff, CLOSE));
-    const setup = setupOf(session, up, cutoff, tcfg.setup_minutes ?? 30, tcfg.no_entry_minutes ?? 5, tcfg.target_r ?? 1.0);
-    if (setup.entry != null) setup.result_pct = resultPct(setup, price, up, tcfg.partial_pct ?? 75);
+    const reach = tcfg.round_stops ? tcfg.round_stop_reach ?? 0.25 : null;
+    const setup = setupOf(session, up, cutoff, tcfg.setup_minutes ?? 30, tcfg.no_entry_minutes ?? 5, tcfg.target_r ?? 1.0, reach);
+    const go = goSetupOf(session, up, row.atr, tcfg.go_stop_atr ?? 0.1, tcfg.target_r ?? 1.0, reach);
+    for (const su of [setup, go]) if (su.entry != null) su.result_pct = resultPct(su, price, up, tcfg.partial_pct ?? 75);
+    go.strong = Math.abs(row.gap_pct || 0) >= (tcfg.go_strong_gap_pct ?? 10) && !!row.earnings;
     return {
       price, open: op, high: st.high, low: st.low,
       open_gap_pct: rnd(pct(prev, op)),
@@ -128,7 +160,7 @@ const Live = (() => {
       change_from_prev_close_pct: rnd(pct(prev, price)),
       gap_fill_pct: rnd(fill, 1),
       status: fill >= 100 ? "filled" : (changeOpen >= 0) === up ? "holding" : "fading",
-      setup, last_time: st.last_time,
+      setup, go, last_time: st.last_time,
       series: fiveMin(st.reg).map((c) => [c.label, c.c]),
     };
   }
@@ -288,7 +320,7 @@ const Live = (() => {
     return out;
   }
 
-  return { PRE, OPEN, CLOSE, hhmm, toMin, ny, fiveMin, setupOf, marketAt, resultPct, trackQuote, marketQuote, merge, Feed, testKey };
+  return { PRE, OPEN, CLOSE, hhmm, toMin, ny, fiveMin, roundStop, setupOf, goSetupOf, marketAt, resultPct, trackQuote, marketQuote, merge, Feed, testKey };
 })();
 
 if (typeof module !== "undefined") module.exports = Live;
