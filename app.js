@@ -1,12 +1,13 @@
 /* Gap Scanner PWA. Reads the daily scan JSON files from a private GitHub repo. */
 "use strict";
 
-const VERSION = "1.6.0";
+const VERSION = "1.7.0";
 const DEFAULT_REPO = "OrT42/Gap-Scanner";
 const LS = {
   token: "gs.token", repo: "gs.repo", days: "gs.days", day: (d) => `gs.day.${d}`,
   filters: "gs.filters", watch: "gs.watch", lastSeen: "gs.lastSeen",
   alpacaKey: "gs.alpacaKey", alpacaSecret: "gs.alpacaSecret", liveOff: "gs.liveOff", live: (d) => `gs.live.${d}`,
+  riskUsd: "gs.riskUsd", maxPosUsd: "gs.maxPosUsd",
 };
 const TREND_HE = { up: "עולה", down: "יורדת", sideways: "דשדוש", unknown: "לא ידוע" };
 
@@ -123,7 +124,7 @@ function setupChip(r, q) {
     : "";
   const spike = su.spike_at && su.state !== "stopped"
     ? `<span class="chip" title="ברק: קפיצה מהירה לסטופ היא ניעור, לא יוצאים. יוצאים רק כשהמחיר מגיע לסטופ לאט">⚡ ספייק לסטופ (ניעור)</span>` : "";
-  return `<span class="chip ${x.c}">${x.i} ${x.t}${detail}</span>${spike}${spyChip(su)}`;
+  return `<span class="chip ${x.c}">${x.i} ${x.t}${detail}</span>${sizeChip(r, su)}${spike}${spyChip(su)}`;
 }
 
 // SPY's 5-minute candle at the entry minute. Barak: no long while SPY is red (or short while green).
@@ -153,7 +154,73 @@ function ruleChips(r) {
   else if (r.market_align === 0) out.push(`<span class="chip bad" title="ברק: לא נגד השוק">⚠ נגד השוק</span>`);
   else if (r.market_align === 1) out.push(`<span class="chip good">✓ עם השוק</span>`);
   if (r.near_extreme) out.push(`<span class="chip good">${r.direction === "up" ? "🏔 ליד שיא שנתי" : "🕳 ליד שפל שנתי"}</span>`);
+  out.push(catalystChip(r));
   return out.join("");
+}
+
+// What caused the gap, from the morning's headlines (scanner/catalyst.py). Information only:
+// Barak does not filter by news. Two types get a warning, because the price tends to stay pinned.
+const CATALYST = {
+  earnings: ["📊", "דוחות"], guidance: ["🧭", "עדכון תחזית"], analyst: ["🏦", "המלצת אנליסט"],
+  merger: ["🤝", "מיזוג או רכישה"], offering: ["💸", "הנפקת מניות"], offering_withdrawn: ["↩", "ביטול הנפקה"],
+  fda: ["💊", "FDA או ניסוי קליני"], management: ["👔", "שינוי בהנהלה"], legal: ["⚖", "משפטי או רגולטורי"],
+  contract: ["📝", "חוזה או שיתוף פעולה"], other: ["📰", "חדשות אחרות"], none: ["🔇", "בלי חדשות"],
+};
+const CATALYST_NOTE = {
+  merger: "מניה שנרכשת נתקעת ליד מחיר העסקה, והגאפ בדרך כלל לא ממשיך",
+  offering: "הנפקה מתומחרת מתחת לשוק, והמחיר נוטה להיתקע ליד מחיר ההנפקה",
+};
+function catalystText(c) {
+  if (!c || !CATALYST[c.type]) return "";
+  const [i, t] = CATALYST[c.type];
+  return `${i} ${c.type === "earnings" && c.types?.includes("guidance") ? "דוחות ועדכון תחזית" : t}`;
+}
+function catalystChip(r) {
+  const c = r.catalyst;
+  if (!c || !CATALYST[c.type]) return "";
+  const note = CATALYST_NOTE[c.type];
+  const title = note || (c.fundamental ? "אירוע שמשנה את תמחור החברה" : "סיבת הגאפ לפי הכותרות");
+  return `<span class="chip ${note ? "bad" : ""}" title="${esc(title)}">${note ? "⚠ " : ""}${catalystText(c)}</span>`;
+}
+
+/* ---------------- position size (risk per trade, set in the settings) ---------------- */
+// Shares = dollar risk / (entry - stop). Barak sizes up when everything lines up (⭐, video 7) and
+// down when SPY works against the trade (video 3: 400 -> 600 shares, or 400 -> 200).
+const riskUsd = () => Number(localStorage.getItem(LS.riskUsd)) || 0;
+const maxPosUsd = () => Number(localStorage.getItem(LS.maxPosUsd)) || 0;
+function sizing(r, su) {
+  if (su?.entry == null || su.stop == null) return null;
+  const perShare = Math.abs(su.entry - su.stop);
+  if (!(perShare > 0)) return null;
+  // R: the result in units of the risk. result_pct is the move with the trade, from the entry.
+  const R = su.result_pct != null ? (su.result_pct / 100) * su.entry / perShare : null;
+  const base = riskUsd();
+  if (!base) return { perShare, R };
+  let mult = 1;
+  const why = [];
+  if (r.preferred) { mult *= 1.5; why.push("⭐ ×1.5"); }
+  if (su.market?.aligned === false) { mult *= 0.5; why.push("SPY נגד ×0.5"); }
+  let shares = Math.floor((base * mult) / perShare);
+  let capped = false;
+  const cap = maxPosUsd();
+  if (cap && shares * su.entry > cap) { shares = Math.floor(cap / su.entry); capped = true; }
+  if (shares < 1) return { perShare, R };
+  return {
+    perShare, R, shares, mult, why, capped,
+    risk: shares * perShare,
+    value: shares * su.entry,
+    pnl: su.result_pct != null ? (su.result_pct / 100) * su.entry * shares : null,
+  };
+}
+const fmtUsd = (v, sign = false) => v == null ? "—"
+  : `${sign && v > 0 ? "+" : v < 0 ? "-" : ""}$${Math.abs(Math.round(v)).toLocaleString("en-US")}`;
+const fmtR = (v) => (v == null ? "—" : `${v > 0 ? "+" : ""}${v.toFixed(1)}R`);
+function sizeChip(r, su) {
+  const z = sizing(r, su);
+  if (!z) return "";
+  if (!z.shares) return z.R != null ? `<span class="chip ${z.R >= 0 ? "good" : "bad"}" title="התוצאה ביחידות סיכון: 1R = המרחק מהכניסה לסטופ"><b class="ltr num">${fmtR(z.R)}</b></span>` : "";
+  return `<span class="chip" title="סיכון ${fmtUsd(z.risk)} · ${z.why.join(", ") || "כמות רגילה"}${z.capped ? " · הוגבל לפי תקרת הפוזיציה" : ""}">💰 <b class="ltr num">${z.shares.toLocaleString("en-US")}</b> מניות</span>`
+    + (z.pnl != null ? `<span class="chip ${z.pnl >= 0 ? "good" : "bad"}"><b class="ltr num">${fmtUsd(z.pnl, true)} · ${fmtR(z.R)}</b></span>` : "");
 }
 
 function marketBar(d) {
@@ -674,11 +741,24 @@ function detailTrack(r) {
           ${q.setup.state === "stopped" ? `<div><div class="l">יציאה בסטופ</div><div class="v ltr num down">${esc(q.setup.stopped_at)} @ ${fmtPrice(q.setup.exit ?? q.setup.stop)}</div></div>` : ""}
           ${q.setup.spike_at && q.setup.state !== "stopped" ? `<div><div class="l">ספייק לסטופ (ניעור)</div><div class="v ltr num">⚡ ${esc(q.setup.spike_at)}</div></div>` : ""}
           ${q.setup.rest_out_at ? `<div><div class="l">היתרה חזרה לכניסה</div><div class="v ltr num">${esc(q.setup.rest_out_at)}</div></div>` : ""}
-          <div><div class="l">${q.setup.state === "target" ? "תוצאה (מימוש + יתרה)" : "מאז הכניסה"}</div><div class="v ltr num ${q.setup.result_pct >= 0 ? "up" : "down"}">${fmtPct(q.setup.result_pct)}</div></div>
+          <div><div class="l">${q.setup.state === "target" ? "תוצאה (מימוש + יתרה)" : "מאז הכניסה"}</div><div class="v ltr num ${q.setup.result_pct >= 0 ? "up" : "down"}">${fmtPct(q.setup.result_pct)}${(() => { const z = sizing(r, q.setup); return z?.R != null ? ` · ${fmtR(z.R)}` : ""; })()}</div></div>
+          ${sizeRows(r, q.setup)}
           ${q.setup.market && SPY_CANDLE[q.setup.market.candle] ? `<div><div class="l">נר SPY בכניסה (5 דק׳, <span class="ltr">${esc(q.setup.market.candle_time)}</span>)</div><div class="v ${q.setup.market.aligned === true ? "up" : q.setup.market.aligned === false ? "down" : ""}">${SPY_CANDLE[q.setup.market.candle].join(" ")}${q.setup.market.aligned === false ? " · נגד העסקה" : q.setup.market.aligned ? " · תומך" : ""}</div></div>` : ""}` : ""}
         </div>
         <p class="muted small">זיהוי אוטומטי בנרות של דקה, ב-30 הדקות הראשונות ולא לפני 09:35: קודם נר נגד הגאפ, ואז הנר הראשון בכיוון הגאפ ששובר את הנר הקודם. יעד ראשון 1:1 עם מימוש 75%, והיתרה עם סטופ בנקודת הכניסה. סטופ נספר רק כשנר נסגר מעברו: ספייק שחזר הוא ניעור. ברק לא נכנס כשהמניה רצה ישר מהפתיחה, וגם לא בלונג כש-SPY בנר אדום (או בשורט כשהוא ירוק). ${isLive() ? "בלייב: נתוני IEX בזמן אמת (נפח חלקי), לא איתות למסחר." : "זו המחשה בדיעבד (עיכוב 15 דק׳), לא איתות למסחר."}</p>
       </div>` : ""}`;
+}
+
+function sizeRows(r, su) {
+  const z = sizing(r, su);
+  if (!z) return "";
+  const perShare = `<div><div class="l">סיכון למניה (כניסה עד סטופ)</div><div class="v ltr num">$${z.perShare.toFixed(2)}</div></div>`;
+  if (!z.shares) return perShare + `<div><div class="l">כמות</div><div class="v small muted">מגדירים סיכון לעסקה בהגדרות ⚙</div></div>`;
+  return perShare + `
+    <div><div class="l">כמות${z.why.length ? ` (${esc(z.why.join(", "))})` : ""}${z.capped ? " · לפי תקרה" : ""}</div><div class="v ltr num">${z.shares.toLocaleString("en-US")}</div></div>
+    <div><div class="l">סיכון בעסקה</div><div class="v ltr num down">${fmtUsd(z.risk)}</div></div>
+    <div><div class="l">שווי הפוזיציה</div><div class="v ltr num">${fmtUsd(z.value)}</div></div>
+    ${z.pnl != null ? `<div><div class="l">רווח/הפסד, לפני עמלות</div><div class="v ltr num ${z.pnl >= 0 ? "up" : "down"}">${fmtUsd(z.pnl, true)}</div></div>` : ""}`;
 }
 
 /* ---------------- detail sheet ---------------- */
@@ -739,6 +819,7 @@ function openDetail(sym) {
         <div><div class="l">ספרד (IEX)</div><div class="v ltr num">${r.spread_pct != null ? r.spread_pct.toFixed(2) + "%" : "—"}</div></div>
         ${"prev_gap_pct" in r ? `<div><div class="l">גאפ אתמול</div><div class="v ltr num ${r.second_gap ? "down" : ""}">${r.prev_gap_pct != null ? fmtPct(r.prev_gap_pct) : "—"}${r.second_gap ? " ⚠" : ""}</div></div>` : ""}
         ${"market_align" in r ? `<div><div class="l">השוק (${esc(state.data.market?.symbol || "SPY")})</div><div class="v ${r.market_align === 1 ? "up" : r.market_align === 0 ? "down" : ""}">${r.market_align === 1 ? "עם השוק ✓" : r.market_align === 0 ? (r.big_gap ? "נגד השוק · גאפ גדול" : "נגד השוק ⚠") : "שוק שטוח"}</div></div>` : ""}
+        ${r.catalyst ? `<div><div class="l">סיבת הגאפ (לפי הכותרות)</div><div class="v ${CATALYST_NOTE[r.catalyst.type] ? "down" : ""}">${catalystText(r.catalyst)}${CATALYST_NOTE[r.catalyst.type] ? ` <span class="small">· ${esc(CATALYST_NOTE[r.catalyst.type])}</span>` : ""}</div></div>` : ""}
         ${r.from_extreme_pct != null ? `<div><div class="l">${r.direction === "up" ? "מרחק משיא שנתי" : "מרחק משפל שנתי"}</div><div class="v ltr num ${r.near_extreme ? "up" : ""}">${fmtPct(r.from_extreme_pct)}</div></div>` : ""}
       </div>
 
@@ -768,6 +849,7 @@ function openDetail(sym) {
           <a class="btn" target="_blank" rel="noopener" href="https://finviz.com/quote.ashx?t=${encodeURIComponent(r.symbol)}">Finviz</a>
           <a class="btn" target="_blank" rel="noopener" href="https://finance.yahoo.com/quote/${encodeURIComponent(r.symbol)}">Yahoo Finance</a>
           <a class="btn" target="_blank" rel="noopener" href="https://stocktwits.com/symbol/${encodeURIComponent(r.symbol)}">StockTwits</a>
+          <a class="btn" target="_blank" rel="noopener" title="הדיווחים הרשמיים: 8-K (דוחות ואירועים), 10-Q, 10-K" href="https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&amp;CIK=${encodeURIComponent(r.symbol)}&amp;type=8-K&amp;owner=include&amp;count=40">דיווחים ל-SEC</a>
         </div>
       </div>
       <p class="foot">כלי סינון בלבד ואינו ייעוץ השקעות.</p>
@@ -948,6 +1030,34 @@ async function saveLiveKey(root) {
   render();
 }
 
+function riskForm() {
+  const v = (x) => (x ? String(x) : "");
+  return `
+  <b>גודל פוזיציה</b>
+  <p class="muted small" style="margin:6px 0 0">כמה דולר אתה מוכן להפסיד בעסקה אחת. מזה האפליקציה מחשבת את מספר המניות בכל כניסה:
+    הסיכון לעסקה חלקי המרחק מהכניסה לסטופ. בעסקה מועדפת (⭐) הכמות גדלה פי 1.5, וכשנר ה-SPY נגד העסקה היא קטנה בחצי, כמו אצל ברק.</p>
+  <div class="field">
+    <label for="f-risk">סיכון לעסקה ($)</label>
+    <input id="f-risk" type="number" inputmode="decimal" min="0" step="10" placeholder="למשל 200" value="${v(riskUsd())}">
+  </div>
+  <div class="field">
+    <label for="f-maxpos">תקרת פוזיציה ($, לא חובה)</label>
+    <input id="f-maxpos" type="number" inputmode="decimal" min="0" step="100" placeholder="כוח הקנייה בחשבון" value="${v(maxPosUsd())}">
+    <small>כשהסטופ צמוד, הכמות יכולה לצאת גדולה מהחשבון. התקרה מגבילה את שווי הפוזיציה.</small>
+  </div>
+  <div class="row"><button class="btn primary" data-act="risk-save">שמירה</button></div>
+  <p class="muted small" style="margin:6px 0 0">נשמר רק במכשיר. התוצאות מוצגות גם ביחידות סיכון (R): ‎+1R הוא רווח בגובה הסיכון.</p>`;
+}
+
+function saveRisk(root) {
+  const num = (id) => Math.max(0, Number($(id, root).value) || 0);
+  const risk = num("#f-risk"), cap = num("#f-maxpos");
+  localStorage.setItem(LS.riskUsd, risk ? String(risk) : "");
+  localStorage.setItem(LS.maxPosUsd, cap ? String(cap) : "");
+  render();
+  toast(risk ? `סיכון לעסקה: ${fmtUsd(risk)}` : "חישוב הכמות כבוי");
+}
+
 function openSettings() {
   openSheet(`
     <header><div class="title"><div class="sym">הגדרות</div></div>
@@ -955,6 +1065,7 @@ function openSettings() {
     <div class="body">
       <div class="panel" style="margin:0">${settingsForm(false)}</div>
       <div class="panel" style="margin:0" data-live-form>${liveForm()}</div>
+      <div class="panel" style="margin:0">${riskForm()}</div>
       <div class="panel" style="margin:0"><b>איך יוצרים טוקן חדש</b>${tokenHelp()}</div>
       <div class="panel" style="margin:0">
         <b>התקנה במסך הבית</b>
@@ -968,6 +1079,7 @@ function openSettings() {
     if (e.target.closest("[data-act=save]")) return saveSettings(root, false);
     if (e.target.closest("[data-act=showtoken]")) { const i = $("#f-token", root); i.type = i.type === "password" ? "text" : "password"; return; }
     if (e.target.closest("[data-act=live-save]")) return saveLiveKey(root);
+    if (e.target.closest("[data-act=risk-save]")) return saveRisk(root);
     if (e.target.closest("[data-act=live-del]")) {
       for (const k of [LS.alpacaKey, LS.alpacaSecret, LS.liveOff]) localStorage.removeItem(k);
       liveSync(); render(); toast("מפתח הלייב נמחק מהמכשיר"); closeSheet(); return;
