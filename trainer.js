@@ -74,16 +74,17 @@ const Trainer = (() => {
   const beyond = (side, px, lvl) => (side === "long" ? px <= lvl : px >= lvl);
   function log(kind, text) { S.events.push({ t: hhmm(nowMin()), kind, text }); }
 
+  // Without a written stop the size and R are measured in a fixed unit: a quarter of the daily range.
+  const unit = (px) => Math.max(0.01, S.sc.row.atr ? 0.25 * S.sc.row.atr : 0.01 * px);
   function enter() {
-    const px = price(), side = S.side, stop = Number(S.stopIn);
-    if (!(stop > 0)) return toast("קודם סטופ: ברק לא נכנס בלי לדעת איפה יוצאים");
-    if (sgnOf(side) * (px - stop) <= 0) return toast(side === "long" ? "בלונג הסטופ מתחת למחיר" : "בשורט הסטופ מעל המחיר");
-    const per = Math.abs(px - stop), shares = Math.max(1, Math.floor(S.risk / per));
+    const px = price(), side = S.side, stop = Number(S.stopIn) > 0 ? Number(S.stopIn) : null;
+    if (stop != null && sgnOf(side) * (px - stop) <= 0) return toast(side === "long" ? "בלונג הסטופ מתחת למחיר" : "בשורט הסטופ מעל המחיר");
+    const per = stop != null ? Math.abs(px - stop) : unit(px), shares = Math.max(1, Math.floor(S.risk / per));
     const target = Number(S.targetIn) > 0 ? Number(S.targetIn) : px + sgnOf(side) * per;
     S.pos = { side, shares, avg: px, stop, stop0: stop, target, initRisk: per * shares, initShares: shares, entryT: nowMin(),
       entryPx: px, fills: [{ t: hhmm(nowMin()), px, sh: shares, kind: "entry" }], exits: [], realized: 0, partialDone: false,
       mfe: 0, mae: 0, stopMoves: [] };
-    log("entry", `${side === "long" ? "לונג" : "שורט"} ${shares} @ ${fmtPrice(px)} · סטופ ${fmtPrice(stop)} · יעד ${fmtPrice(target)}`);
+    log("entry", `${side === "long" ? "לונג" : "שורט"} ${shares} @ ${fmtPrice(px)} · סטופ ${stop != null ? fmtPrice(stop) : "בראש"} · יעד ${fmtPrice(target)}`);
     if (!S.playing) play(true);
     paint();
   }
@@ -123,7 +124,7 @@ const Trainer = (() => {
     const p = S.pos;
     if (!p || !(v > 0)) return;
     if (beyond(p.side, price(), v)) return toast("הסטופ הזה כבר מאחורי המחיר");
-    p.stopMoves.push({ t: hhmm(nowMin()), from: p.stop, to: v, against: sgnOf(p.side) * (v - p.stop) < 0 });
+    p.stopMoves.push({ t: hhmm(nowMin()), from: p.stop, to: v, against: p.stop != null && sgnOf(p.side) * (v - p.stop) < 0 });
     p.stop = v;
     log("stop", `סטופ ל-${fmtPrice(v)}${why ? ` (${why})` : ""}`);
     if (!S.ff) paint();
@@ -139,7 +140,7 @@ const Trainer = (() => {
     const p = S.pos;
     if (!p) return;
     track(px);
-    if (S.stopMode === "touch" && beyond(p.side, px, p.stop)) {
+    if (p.stop != null && S.stopMode === "touch" && beyond(p.side, px, p.stop)) {
       const b = S.bars[S.i];
       const fill = S.tick === 0 && beyond(p.side, b.o, p.stop) ? b.o : p.stop;   // a gap through the stop fills at the open
       return exit(p.shares, fill, "stop");
@@ -151,7 +152,7 @@ const Trainer = (() => {
   }
   function onClose(b) {
     const p = S.pos;
-    if (p && S.stopMode === "close" && beyond(p.side, b.c, p.stop)) exit(p.shares, b.c, "stop");
+    if (p && p.stop != null && S.stopMode === "close" && beyond(p.side, b.c, p.stop)) exit(p.shares, b.c, "stop");
   }
   function finish() {
     play(false);
@@ -195,20 +196,23 @@ const Trainer = (() => {
     if (spy?.aligned === false) out.push(["warn", `SPY בנר 5 דקות ${spy.candle === "green" ? "ירוק" : "אדום"} נגדך בכניסה`]);
     else if (spy?.aligned) out.push(["ok", "נר 5 הדקות של SPY תמך בכיוון"]);
     const per = t.initRisk / t.initShares, atr = S.sc.row.atr;
-    if (atr) {
+    if (t.stop0 == null) {
+      out.push(["info", `נכנסת בלי סטופ כתוב (סטופ בראש). הכמות וה-R נמדדו לפי יחידה של ${fmtPrice(per)} למניה (0.25 ATR)`]);
+      if (t.mae <= -1.5) out.push(["warn", `בלי סטופ קבוע העסקה הגיעה עד ${fmtR(t.mae)} נגדך. ברק יוצא ברגע שהרמה שבראש נשברת בסגירת נר`]);
+    } else if (atr) {
       const k = per / atr, far = k > 0.6, tight = k < 0.1;
       out.push([far || tight ? "warn" : "info", `סטופ במרחק ${fmtPrice(per)} = ${k.toFixed(2)} ATR (${((per / t.entryPx) * 100).toFixed(1)}% מהמחיר)${far ? ": רחוק מאוד, היעד 1:1 יהיה קשה להשגה" : tight ? ": צמוד מאוד, הרעש של נר אחד יוציא אותך. ברק שם סטופ מעבר לרמה הגיונית (קצה התנועה הנגדית, גבוה/נמוך אחרון)" : ""}`]);
     }
     const stopExit = t.exits.find((e) => e.why === "stop");
     if (stopExit && t.R < -1.3) out.push(["warn", `יציאה בסטופ עלתה ${fmtR(t.R)}, יותר מהסיכון שתכננת: נר נסגר רחוק מעבר לסטופ. בסטופ צמוד, סטופ קשיח חוסך את זה`]);
-    const whole = up ? Math.floor(t.stop0) : Math.ceil(t.stop0);
-    if (Math.abs(whole - t.stop0) < 0.25 * per && (up ? t.stop0 > whole : t.stop0 < whole)) out.push(["warn", `הסטופ ${fmtPrice(t.stop0)} ממש לפני מספר עגול (${whole}): ברק שם מעבר לו (סרטון 8)`]);
+    const whole = t.stop0 == null ? null : up ? Math.floor(t.stop0) : Math.ceil(t.stop0);
+    if (whole != null && Math.abs(whole - t.stop0) < 0.25 * per && (up ? t.stop0 > whole : t.stop0 < whole)) out.push(["warn", `הסטופ ${fmtPrice(t.stop0)} ממש לפני מספר עגול (${whole}): ברק שם מעבר לו (סרטון 8)`]);
     const rr = Math.abs(t.target - t.entryPx) / per;
-    if (rr < 0.95) out.push(["warn", `יעד ביחס 1:${rr.toFixed(1)}: ברק לא יורד מ-1:1`]);
+    if (t.stop0 != null && rr < 0.95) out.push(["warn", `יעד ביחס 1:${rr.toFixed(1)}: ברק לא יורד מ-1:1`]);
     const against = t.stopMoves.filter((x) => x.against);
     if (against.length) out.push(["warn", `הזזת את הסטופ נגדך ${against.length === 1 ? "פעם אחת" : `${against.length} פעמים`}: זה הופך הפסד קטן לגדול`]);
     const stopped = t.exits.some((e) => e.why === "stop");
-    const panic = !stopped && t.R < -0.1 && t.mae > -0.95;
+    const panic = t.stop0 != null && !stopped && t.R < -0.1 && t.mae > -0.95;
     if (panic) out.push(["info", `יצאת בהפסד לפני הסטופ (${fmtR(t.R)}). לפעמים נכון, אבל אם זה מפחד ולא מסיבה, זה שוחק את היחס`]);
     if (t.mfe >= 1 && !t.exits.some((e) => e.why === "target" || e.why === "partial")) out.push(["warn", `העסקה הגיעה ל-${fmtR(t.mfe)} לטובתך ולא מימשת: ברק מממש 75% ב-1:1`]);
     if (t.mfe >= 1 && t.R <= 0) out.push(["warn", "עסקה שהייתה ב-1R ברווח נגמרה בהפסד או באפס"]);
@@ -392,7 +396,7 @@ const Trainer = (() => {
       { v: r.prev_close, name: "סגירה קודמת", cls: "prev" }, { v: op, name: "פתיחה", cls: "open" },
       { v: r.pm_high, name: "גבוה טרום", cls: "pm" }, { v: r.pm_low, name: "נמוך טרום", cls: "pm" },
     ];
-    if (p) lines.push({ v: p.avg, name: "כניסה", cls: "entry", keep: true }, { v: p.stop, name: "סטופ", cls: "stop", keep: true }, { v: p.target, name: "יעד", cls: "target", keep: true });
+    if (p) lines.push({ v: p.avg, name: "כניסה", cls: "entry", keep: true }, ...(p.stop != null ? [{ v: p.stop, name: "סטופ", cls: "stop", keep: true }] : []), { v: p.target, name: "יעד", cls: "target", keep: true });
     else if (Number(S.stopIn) > 0) lines.push({ v: Number(S.stopIn), name: "סטופ מתוכנן", cls: "stop", keep: true });
     const marks = S.trades.concat(p ? [p] : []).flatMap((t) => [...t.fills.map((f) => ({ m: toMin(f.t), px: f.px, cls: "in" })), ...t.exits.map((e) => ({ m: toMin(e.t), px: e.px, cls: "out" }))]);
     const win = Math.max(30, Math.min(78, Math.floor((q("chart").clientWidth || 600) / 9)));   // ~9px a candle
@@ -413,33 +417,33 @@ const Trainer = (() => {
       const r = (p.realized + open) / p.initRisk;
       return `<div class="t-pos ${r >= 0 ? "good" : "bad"}">
         <div><b>${p.side === "long" ? "לונג" : "שורט"} ${p.shares}</b> @ <span class="ltr num">${fmtPrice(p.avg)}</span>
-          · סטופ <span class="ltr num">${fmtPrice(p.stop)}</span> · יעד <span class="ltr num">${fmtPrice(p.target)}</span>
+          · סטופ ${p.stop != null ? `<span class="ltr num">${fmtPrice(p.stop)}</span>` : "בראש"} · יעד <span class="ltr num">${fmtPrice(p.target)}</span>
           · <b class="ltr num ${r >= 0 ? "up" : "down"}">${fmtR(r)} ${fmtUsd(p.realized + open)}</b></div>
         <div class="row">
           <button class="btn" data-t="part">ממש 75%</button>
           <button class="btn" data-t="be">סטופ לכניסה</button>
           <button class="btn" data-t="add" title="ברק מוסיף כשהעסקה מקבלת אישור (סרטון 9)">➕ הוסף חצי</button>
           <button class="btn danger" data-t="out">צא מהכל</button>
-          <label class="t-stopedit">סטופ <input type="number" step="0.01" data-t="stopedit" value="${p.stop.toFixed(2)}" inputmode="decimal"><button class="btn" data-t="stopset">עדכן</button></label>
+          <label class="t-stopedit">סטופ <input type="number" step="0.01" data-t="stopedit" value="${p.stop != null ? p.stop.toFixed(2) : ""}" placeholder="בראש" inputmode="decimal"><button class="btn" data-t="stopset">עדכן</button></label>
         </div>
-        <div class="muted small">סיכון התחלתי ${fmtUsd(p.initRisk).replace("+", "")} (${fmtPrice(per)} למניה) · ${S.stopMode === "close" ? "סטופ מנטלי: יוצא רק בסגירת נר מעבר לו" : "סטופ קשיח"}</div>
+        <div class="muted small">${p.stop0 == null ? `יחידת R: ${fmtPrice(per)} למניה (0.25 ATR) · ${fmtUsd(p.initRisk).replace("+", "")} · הסטופ בראש שלך, יוצאים בכפתור` : `סיכון התחלתי ${fmtUsd(p.initRisk).replace("+", "")} (${fmtPrice(per)} למניה) · ${S.stopMode === "close" ? "סטופ מנטלי: יוצא רק בסגירת נר מעבר לו" : "סטופ קשיח"}`}</div>
       </div>`;
     }
     const sh = shown(), prev = sh.length > 1 ? sh[sh.length - 2] : sh[sh.length - 1];
     const dayH = sh.length ? Math.max(...sh.map((b) => b.h)) : null, dayL = sh.length ? Math.min(...sh.map((b) => b.l)) : null;
     const long = S.side === "long", stop = Number(S.stopIn);
-    const per = stop > 0 ? Math.abs(px - stop) : null, valid = per && sgnOf(S.side) * (px - stop) > 0;
+    const per = stop > 0 ? Math.abs(px - stop) : unit(px), valid = !(stop > 0) || sgnOf(S.side) * (px - stop) > 0;
     const sugg = (v) => (v == null ? "" : v.toFixed(2));
     return `<div class="t-new">
       <div class="row t-side"><button class="btn ${!long ? "primary" : ""}" data-t="side" data-v="short">▼ שורט</button><button class="btn ${long ? "primary" : ""}" data-t="side" data-v="long">▲ לונג</button></div>
       <div class="row t-stoprow">
-        <label>סטופ <input type="number" step="0.01" data-t="stopin" value="${esc(S.stopIn)}" inputmode="decimal" placeholder="חובה"></label>
+        <label>סטופ <input type="number" step="0.01" data-t="stopin" value="${esc(S.stopIn)}" inputmode="decimal" placeholder="בראש"></label>
         ${prev ? `<button class="badge" data-t="sugg" data-v="${sugg(long ? prev.l - 0.01 : prev.h + 0.01)}">מעבר לנר הקודם</button>` : ""}
         ${dayH != null ? `<button class="badge" data-t="sugg" data-v="${sugg(long ? dayL - 0.01 : dayH + 0.01)}">מעבר ל${long ? "נמוך" : "גבוה"} היום</button>` : ""}
         <label>יעד <input type="number" step="0.01" data-t="targetin" value="${esc(S.targetIn)}" inputmode="decimal" placeholder="1:1"></label>
       </div>
       <div class="row"><button class="btn primary" data-t="enter" ${S.i < 0 ? "disabled" : ""}>${long ? "▲ קנה" : "▼ מכור בשורט"} במחיר השוק</button>
-        <span class="muted small">${valid ? `${Math.max(1, Math.floor(S.risk / per))} מניות (שווי $${Math.round(Math.max(1, Math.floor(S.risk / per)) * px).toLocaleString("en-US")}) · סיכון $${S.risk} · יעד 1:1 ${fmtPrice(px + sgnOf(S.side) * per)}` : stop > 0 ? "⚠ הסטופ בצד הלא נכון" : "קבע סטופ כדי לראות כמות"}</span></div>
+        <span class="muted small">${valid ? `${Math.max(1, Math.floor(S.risk / per))} מניות (שווי $${Math.round(Math.max(1, Math.floor(S.risk / per)) * px).toLocaleString("en-US")}) · ${stop > 0 ? `סיכון $${S.risk}` : `בלי סטופ: יחידה ${fmtPrice(per)} (0.25 ATR)`} · יעד 1:1 ${fmtPrice(px + sgnOf(S.side) * per)}` : "⚠ הסטופ בצד הלא נכון"}</span></div>
     </div>`;
   }
 
