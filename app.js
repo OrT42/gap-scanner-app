@@ -1,7 +1,7 @@
 /* Gap Scanner PWA. Reads the daily scan JSON files from a private GitHub repo. */
 "use strict";
 
-const VERSION = "1.7.0";
+const VERSION = "1.8.0";
 const DEFAULT_REPO = "OrT42/Gap-Scanner";
 const LS = {
   token: "gs.token", repo: "gs.repo", days: "gs.days", day: (d) => `gs.day.${d}`,
@@ -463,6 +463,7 @@ function topBar() {
     <div class="spacer"></div>
     <button class="scan-btn ${state.scan ? "busy" : ""} ${!state.scan && buttonMode() === "closed" ? "done" : ""}" data-act="scan" ${state.scan || buttonMode() === "closed" ? "disabled" : ""}>${scanLabel()}</button>
     <button class="icon-btn ${state.loading ? "spin" : ""}" data-act="refresh" aria-label="רענון"><span>⟳</span></button>
+    <button class="icon-btn" data-act="trainer" aria-label="אימון" title="אימון על ימים אמיתיים"><span>🎓</span></button>
     <button class="icon-btn" data-act="journal" aria-label="יומן עסקאות" title="יומן עסקאות"><span>📒</span></button>
     <button class="icon-btn" data-act="settings" aria-label="הגדרות"><span>⚙</span></button>
   </header>`;
@@ -1407,6 +1408,7 @@ function bindMain(root) {
     if (act === "refresh") return load({ quiet: false });
     if (act === "settings") return openSettings();
     if (act === "journal") return openJournal();
+    if (act === "trainer") return Trainer.open();
     if (act === "scan") return scanNow();
     if (act === "older" || act === "newer") {
       const i = state.days.findIndex((x) => x.date === state.current) + (act === "older" ? 1 : -1);

@@ -284,3 +284,73 @@ button.badge { font: inherit; font-size: .78rem; cursor: pointer; }
 .jlist { display: grid; gap: 6px; }
 .jitem { display: flex; justify-content: space-between; gap: 12px; align-items: center; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; }
 .jres { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+
+/* ---------- practice mode (1.8.0) ---------- */
+#trainer-root:empty { display: none; }
+.t-wrap { position: fixed; inset: 0; z-index: 60; background: var(--bg); display: flex; flex-direction: column; }
+.t-head { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+.t-head .muted { flex: 1; min-width: 0; font-size: .86rem; }
+.t-clock { font-weight: 800; font-size: 1.1rem; }
+.t-body { flex: 1; overflow-y: auto; padding: 12px 16px 40px; display: flex; flex-direction: column; gap: 12px; max-width: 1100px; width: 100%; margin: 0 auto; }
+.t-body > * { flex-shrink: 0; }
+.t-pre ul { margin: 6px 0; padding-inline-start: 20px; }
+.t-prefs { align-items: center; gap: 14px; margin-top: 8px; font-size: .9rem; }
+.t-prefs input, .t-prefs select, .t-order input, .t-ctl select, .t-review select {
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px; margin-inline-start: 6px;
+}
+.t-prefs input[type=number] { width: 90px; direction: ltr; }
+.t-facts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.t-news { display: grid; gap: 4px; font-size: .88rem; }
+.t-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.t-quote { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.t-px { font-size: 1.6rem; font-weight: 800; }
+.t-tf { display: flex; gap: 6px; }
+.t-tf .badge.on { border-color: var(--accent); color: var(--accent); }
+.t-chart, .t-spy > div { width: 100%; }
+.t-svg { display: block; direction: ltr; }
+.t-svg .t-grid { stroke: var(--line); stroke-width: 1; }
+.t-svg .t-ax, .t-svg .t-time, .t-svg .t-lbl, .t-svg .t-name { font-size: 10px; fill: var(--muted); }
+.t-svg .t-name, .t-svg .t-lbl, .t-svg .t-time { paint-order: stroke; stroke: var(--bg); stroke-width: 3px; stroke-linejoin: round; }
+.t-svg .t-time { text-anchor: middle; }
+.t-svg .t-up { stroke: var(--up); fill: var(--up); }
+.t-svg .t-down { stroke: var(--down); fill: var(--down); }
+.t-svg .t-vol { opacity: .35; stroke: none; }
+.t-svg .t-line { stroke-width: 1; stroke-dasharray: 4 3; stroke: var(--muted); }
+.t-svg .t-line.open { stroke-dasharray: none; opacity: .6; }
+.t-svg .t-line.pm { stroke-dasharray: 1 3; }
+.t-svg .t-line.entry { stroke: var(--accent); stroke-dasharray: none; stroke-width: 1.5; }
+.t-svg .t-line.stop { stroke: var(--down); stroke-width: 1.5; }
+.t-svg .t-line.target { stroke: var(--up); stroke-width: 1.5; }
+.t-svg .t-lbl.entry, .t-svg .t-name.entry { fill: var(--accent); }
+.t-svg .t-lbl.stop, .t-svg .t-name.stop { fill: var(--down); }
+.t-svg .t-lbl.target, .t-svg .t-name.target { fill: var(--up); }
+.t-svg .t-mark { stroke: var(--bg); stroke-width: 2; }
+.t-svg .t-mark.in { fill: var(--accent); }
+.t-svg .t-mark.out { fill: #f5b942; }
+.t-svg .t-mark.sys { fill: none; stroke: #b18cff; stroke-width: 2; }
+.t-spy { border-top: 1px dashed var(--line); padding-top: 4px; }
+.t-ctl { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.t-order { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; }
+.t-order .row { align-items: center; margin: 4px 0; }
+.t-order input { width: 96px; direction: ltr; }
+.t-pos.good { border-inline-start: 3px solid var(--up); padding-inline-start: 8px; }
+.t-pos.bad { border-inline-start: 3px solid var(--down); padding-inline-start: 8px; }
+.t-stopedit { display: inline-flex; align-items: center; gap: 4px; }
+.t-log { display: grid; gap: 3px; font-size: .84rem; }
+.t-sum, .t-hist { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; }
+.t-sum > div, .t-hist > div { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 9px 12px; display: flex; flex-direction: column; }
+.t-sum b, .t-hist b { font-size: 1.15rem; }
+.t-sum span, .t-hist span { color: var(--muted); font-size: .76rem; }
+.t-check { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 4px; font-size: .9rem; }
+.t-check .ok { color: var(--up); }
+.t-check .warn { color: #f5b942; }
+.t-check .info { color: var(--muted); }
+@media (max-width: 560px) { .t-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } .t-px { font-size: 1.3rem; } }
+/* the top bar on a phone: room for the practice and journal buttons */
+.top .icon-btn, .top .scan-btn { flex-shrink: 0; }
+@media (max-width: 520px) {
+  .top { gap: 6px; padding: 10px 10px; }
+  .brand span { display: none; }
+  .top .icon-btn { width: 38px; height: 38px; }
+  .top .scan-btn { padding: 0 10px; height: 38px; }
+}
