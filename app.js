@@ -1,7 +1,7 @@
 /* Gap Scanner PWA. Reads the daily scan JSON files from a private GitHub repo. */
 "use strict";
 
-const VERSION = "1.8.1";
+const VERSION = "1.8.2";
 const DEFAULT_REPO = "OrT42/Gap-Scanner";
 const LS = {
   token: "gs.token", repo: "gs.repo", days: "gs.days", day: (d) => `gs.day.${d}`,

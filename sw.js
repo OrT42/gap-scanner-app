@@ -1,5 +1,5 @@
 /* Offline support: cache the app shell. Scan data is cached by the app itself. */
-const CACHE = "gap-scanner-v1.8.1";
+const CACHE = "gap-scanner-v1.8.2";
 const SHELL = ["./", "index.html", "styles.css", "app.js", "live.js", "trainer.js", "manifest.webmanifest",
   "icons/icon-192.png", "icons/icon-512.png", "icons/apple-touch-icon.png"];
 

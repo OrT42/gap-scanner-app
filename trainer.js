@@ -5,9 +5,9 @@
 "use strict";
 
 const Trainer = (() => {
-  const OPEN = 570, CLOSE = 960, TICKS = 4;
+  const OPEN = 570, CLOSE = 960, TICKS = 60;   // a tick is one second of market time
   const LS_HIST = "gs.training", LS_PLAYED = "gs.trainingPlayed", LS_PREFS = "gs.trainingPrefs";
-  const SPEEDS = [[0.4, "מהיר מאוד"], [1, "שנייה לנר"], [2, "2 שניות לנר"], [5, "5 שניות לנר"], [15, "15 שניות לנר"]];
+  const SPEEDS = [1, 2, 4];   // ×1 is real time: a minute candle takes a minute
   let S = null;            // the session
   let index = null;        // training/index.json
 
@@ -16,7 +16,7 @@ const Trainer = (() => {
   const sgnOf = (side) => (side === "long" ? 1 : -1);
   const fmtR = (r) => (r == null || !isFinite(r) ? "—" : `${r >= 0 ? "+" : "−"}${Math.abs(r).toFixed(2)}R`);
   const fmtUsd = (v) => (v == null ? "—" : `${v >= 0 ? "+" : "−"}$${Math.abs(v).toFixed(0)}`);
-  const prefs = () => Object.assign({ risk: 400, speed: 1, stopMode: "close", auto: true, tf: 1, filter: "all" }, readJSON(LS_PREFS, {}));
+  const prefs = () => Object.assign({ risk: 400, x: 1, stopMode: "close", autoMgmt: false, tf: 1, filter: "all" }, readJSON(LS_PREFS, {}));
   const savePrefs = (p) => writeJSON(LS_PREFS, { ...prefs(), ...p });
 
   /* ---------------- data ---------------- */
@@ -36,13 +36,29 @@ const Trainer = (() => {
     const bars = sc.bars.map(([t, o, h, l, c, v]) => ({ m: toMin(t), o, h, l, c, v }));
     const spy = sc.spy.map(([t, o, h, l, c, v]) => ({ m: toMin(t), o, h, l, c, v }));
     S = { sc, bars, spy, up: sc.row.direction === "up", phase: "pre", i: -1, tick: TICKS - 1, playing: false, timer: null,
-      speed: p.speed, tf: p.tf, risk: p.risk, stopMode: p.stopMode, auto: p.auto,
+      x: SPEEDS.includes(p.x) ? p.x : 1, tf: p.tf, risk: p.risk, stopMode: p.stopMode, auto: p.autoMgmt,
       side: sc.row.direction === "up" ? "long" : "short", stopIn: "", targetIn: "", pos: null, trades: [], events: [] };
     render();
   }
 
   // The price path inside a candle: open, the far extreme first, then the other, then the close.
-  function path(b) { return b.c >= b.o ? [b.o, b.l, b.h, b.c] : [b.o, b.h, b.l, b.c]; }
+  // Spread over the minute's 60 seconds in proportion to the distance travelled, to move smoothly.
+  const paths = new WeakMap();
+  function path(b) {
+    if (paths.has(b)) return paths.get(b);
+    const w = b.c >= b.o ? [b.o, b.l, b.h, b.c] : [b.o, b.h, b.l, b.c];
+    const legs = [0, 1, 2].map((k) => Math.abs(w[k + 1] - w[k])), total = legs.reduce((a, c) => a + c, 0);
+    const out = [];
+    for (let t = 0; t < TICKS; t++) {
+      if (!total) { out.push(b.o); continue; }
+      let d = (t / (TICKS - 1)) * total, k = 0;
+      while (k < 2 && d > legs[k]) { d -= legs[k]; k++; }
+      out.push(Math.round((w[k] + Math.sign(w[k + 1] - w[k]) * Math.min(d, legs[k])) * 10000) / 10000);
+    }
+    out[TICKS - 1] = b.c;
+    paths.set(b, out);
+    return out;
+  }
   // The candle as it looks at the current tick (partial while it forms).
   function partial(i, tick) {
     const b = S.bars[i], p = path(b).slice(0, tick + 1);
@@ -66,7 +82,7 @@ const Trainer = (() => {
   function play(on) {
     S.playing = on;
     clearInterval(S.timer);
-    if (on) S.timer = setInterval(step, (S.speed * 1000) / TICKS);
+    if (on) S.timer = setInterval(step, 1000 / S.x);
     paint();
   }
 
@@ -353,7 +369,7 @@ const Trainer = (() => {
           <div class="row t-prefs">
             <label>סיכון לעסקה $<input type="number" data-t="risk" value="${S.risk}" min="10" step="10" inputmode="numeric"></label>
             <label>סטופ <select data-t="stopmode"><option value="close" ${S.stopMode === "close" ? "selected" : ""}>מנטלי: סגירת נר (סרטון 6)</option><option value="touch" ${S.stopMode === "touch" ? "selected" : ""}>קשיח: נגיעה</option></select></label>
-            <label class="check" style="margin:0"><input type="checkbox" data-t="auto" ${S.auto ? "checked" : ""}> ניהול לפי ברק: 75% ביעד, היתרה בכניסה</label>
+            <label class="check" style="margin:0"><input type="checkbox" data-t="auto" ${S.auto ? "checked" : ""}> ניהול אוטומטי: מימוש 75% ביעד והזזת היתרה לכניסה (כבוי: אתה מבצע הכל)</label>
           </div>
         </div>
         <div class="row"><button class="btn primary" data-t="go">▶ פתיחת המסחר (09:30)</button><button class="btn" data-t="new">תרחיש אחר</button></div>
@@ -370,7 +386,7 @@ const Trainer = (() => {
       <div class="t-ctl">
         <button class="btn" data-t="play"></button>
         <button class="btn" data-t="step" title="נר אחד">⏭ נר</button>
-        <select data-t="speed">${SPEEDS.map(([v, n]) => `<option value="${v}" ${v === S.speed ? "selected" : ""}>${n}</option>`).join("")}</select>
+        <span class="t-speed">${SPEEDS.map((v) => `<button class="badge" dir="ltr" data-t="x" data-v="${v}">×${v}</button>`).join("")}</span>
         <button class="btn" data-t="ff">⏩ עד הסגירה</button>
       </div>
       <div class="t-order" data-t="order"></div>
@@ -384,13 +400,14 @@ const Trainer = (() => {
     if (!S || S.phase !== "live" || !el.querySelector(".t-live")) return;
     const q = (k) => el.querySelector(`[data-t="${k}"]`);
     const sh = shown(), px = price(), r = S.sc.row, op = S.bars[0].o;
-    const sec = S.i < 0 ? 0 : Math.round((S.tick / TICKS) * 60);
+    const sec = S.i < 0 ? 0 : S.tick;
     q("clock").textContent = `${hhmm(nowMin())}:${String(sec).padStart(2, "0")}`;
     const chg = ((px - op) / op) * 100, chgC = ((px - r.prev_close) / r.prev_close) * 100;
     q("quote").innerHTML = `<span class="t-px ltr num">${fmtPrice(px)}</span>
       <span class="ltr num ${chg >= 0 ? "up" : "down"}">${fmtPct(chg)}</span> <span class="muted small">מהפתיחה</span>
       <span class="ltr num muted small">${fmtPct(chgC)} מהסגירה</span>`;
     el.querySelectorAll('[data-t="tf"]').forEach((b) => b.classList.toggle("on", Number(b.dataset.v) === S.tf));
+    el.querySelectorAll('[data-t="x"]').forEach((b) => b.classList.toggle("on", Number(b.dataset.v) === S.x));
     const p = S.pos;
     const lines = [
       { v: r.prev_close, name: "סגירה קודמת", cls: "prev" }, { v: op, name: "פתיחה", cls: "open" },
@@ -505,6 +522,7 @@ const Trainer = (() => {
     if (k === "play") return play(!S.playing);
     if (k === "step") { play(false); for (let n = 0; n < TICKS; n++) step(); return; }
     if (k === "ff") return fastForward();
+    if (k === "x") { S.x = Number(t.dataset.v); savePrefs({ x: S.x }); if (S.playing) play(true); else paint(); return; }
     if (k === "tf") { S.tf = Number(t.dataset.v); savePrefs({ tf: S.tf }); return paint(); }
     if (k === "side") { S.side = t.dataset.v; S.stopIn = ""; return paint(); }
     if (k === "sugg") { S.stopIn = t.dataset.v; return paint(); }
@@ -532,10 +550,10 @@ const Trainer = (() => {
     const k = t.dataset.t;
     if (k === "filter") savePrefs({ filter: t.value });
     if (!S) return;
-    if (k === "speed") { S.speed = Number(t.value); savePrefs({ speed: S.speed }); if (S.playing) play(true); }
+
     if (k === "risk") { S.risk = Math.max(10, Number(t.value) || 400); savePrefs({ risk: S.risk }); }
     if (k === "stopmode") { S.stopMode = t.value; savePrefs({ stopMode: S.stopMode }); }
-    if (k === "auto") { S.auto = t.checked; savePrefs({ auto: S.auto }); }
+    if (k === "auto") { S.auto = t.checked; savePrefs({ autoMgmt: S.auto }); }
   });
   document.addEventListener("keydown", (e) => {
     if (!S || S.phase !== "live" || e.target.closest("input, select, textarea")) return;

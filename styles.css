@@ -305,7 +305,9 @@ button.badge { font: inherit; font-size: .78rem; cursor: pointer; }
 .t-quote { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .t-px { font-size: 1.6rem; font-weight: 800; }
 .t-tf { display: flex; gap: 6px; }
-.t-tf .badge.on { border-color: var(--accent); color: var(--accent); }
+.t-tf .badge.on, .t-speed .badge.on { border-color: var(--accent); color: var(--accent); }
+.t-speed { display: inline-flex; gap: 6px; align-items: center; }
+.t-speed .badge { font-size: .95rem; padding: 6px 12px; cursor: pointer; }
 .t-chart, .t-spy > div { width: 100%; }
 .t-svg { display: block; direction: ltr; }
 .t-svg .t-grid { stroke: var(--line); stroke-width: 1; }
