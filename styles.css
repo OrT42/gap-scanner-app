@@ -356,3 +356,16 @@ button.badge { font: inherit; font-size: .78rem; cursor: pointer; }
   .top .icon-btn { width: 38px; height: 38px; }
   .top .scan-btn { padding: 0 10px; height: 38px; }
 }
+/* practice mode: daily chart, size, passing */
+.t-svg .t-curve { fill: none; stroke-width: 1.5; }
+.t-svg .t-curve.sma20, .t-k.sma20 { stroke: #f5b942; color: #f5b942; }
+.t-svg .t-curve.sma50, .t-k.sma50 { stroke: #a78bfa; color: #a78bfa; }
+.t-svg .t-line.today { stroke: var(--accent); stroke-dasharray: 2 2; stroke-width: 1.5; }
+.t-svg .t-lbl.today, .t-svg .t-name.today { fill: var(--accent); }
+.t-size { gap: 6px; align-items: center; }
+.t-size .badge, .t-passbox .badge { cursor: pointer; padding: 6px 10px; }
+.t-size .badge.on, .t-passbox .badge.on { border-color: var(--accent); color: var(--accent); }
+.t-pass { margin-top: 4px; }
+.t-passbox { display: flex; flex-direction: column; gap: 8px; border: 1px dashed var(--line); border-radius: 12px; padding: 10px; }
+.t-passbox .row { gap: 6px; flex-wrap: wrap; }
+.t-dd summary { cursor: pointer; padding: 6px 0; font-weight: 600; }
